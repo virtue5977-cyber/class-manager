@@ -1,5 +1,4 @@
 import { useContext, useEffect, useRef, useSyncExternalStore } from 'react'
-import { createPortal } from 'react-dom'
 import { VaultSessionContext } from '../lib/vault/rewrapContext'
 import { clearRekey, getSyncBlock, heldRekey, isSyncBlocked, subscribeSyncBlock, syncBlockVersion } from '../lib/sync/syncBlock'
 import { noteRecoveryCodeSeen } from '../lib/sync/syncUi'
@@ -12,7 +11,9 @@ const WARN_TEXT: Record<string, string> = {
 }
 
 /**
- * 늘 떠 있는 동기화 막기 자리(App 틀). 켜기·다시 암호화 등이 도는 동안 앱 틀(.layout)을 inert로 막고 작업 창을 그린다.
+ * 늘 떠 있는 동기화 막기 자리. App에서 PinGate 바로 안, .layout 밖에 둔다: 작업 중에는 앱 틀(.layout)만 inert로 막고,
+ * PIN으로 잠기면 이 자리도 잠금 아래(inert·aria-hidden)에 들어가 복구 코드가 잠금 뒤로 새지 않는다.
+ * 켜기·다시 암호화 등이 도는 동안 작업 창을 그린다.
  * 다시 암호화가 끝나면 설정 화면이 없어도 새 복구 코드를 보이고, 확인하면 새 DB에서 표시를 지우도록 적은 뒤 다시 연다.
  */
 export default function SyncBlockHost() {
@@ -33,10 +34,15 @@ export default function SyncBlockHost() {
     if (active && els.some((e) => e.contains(active))) active.blur()
     return () => els.forEach((e, i) => { if (!was[i]) e.removeAttribute('inert') })
   }, [blocked])
-  useEffect(() => { if (block) box.current?.focus() }, [block])
+  // 막기가 시작될 때 한 번만 창으로 포커스를 옮긴다(진행 틱마다 아님). 잠금 아래(inert)면 옮기지 않는다(PIN 칸을 빼앗지 않게).
+  const busy = !!block
+  useEffect(() => {
+    const el = box.current
+    if (busy && el && !el.closest('[inert]')) el.focus()
+  }, [busy])
 
   if (!blocked) return null
-  return createPortal(
+  return (
     <>
       {block && (
         <div className="modal-back">
@@ -71,7 +77,6 @@ export default function SyncBlockHost() {
           )}
         </RecoveryCodeDialog>
       )}
-    </>,
-    document.body,
+    </>
   )
 }

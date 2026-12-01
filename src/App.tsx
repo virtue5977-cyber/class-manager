@@ -101,6 +101,8 @@ function AppMain(props: AppProps & { db: AppDB }) {
   return (
     <AppProviders db={db} fs={fs}>
       <PinGate>
+      {/* 동기화 막기 자리: .layout(작업 중 inert) 밖, PIN 잠금 안(잠기면 함께 inert·가려짐) */}
+      <SyncBlockHost />
       <HashRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
         <GlobalClassContext.Provider value={true}>
         <LayoutFrame>
@@ -109,7 +111,6 @@ function AppMain(props: AppProps & { db: AppDB }) {
           <FlushOnLeave />
           <StartupTasks />
           <SyncRunner />
-          <SyncBlockHost />
           <Sidebar />
           <main className="content" id="main" tabIndex={-1}>
             <HideNamesBar />
