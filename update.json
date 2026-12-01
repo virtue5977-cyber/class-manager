@@ -1,11 +1,11 @@
 {
-  "version": "1.0.1",
+  "version": "1.0.2",
   "shell": 7,
-  "bundle": "bundle-1.0.1.zip",
-  "sha256": "6c0c1a5deccab2e9e651401f99d2d5c8fb329ca36b4bd13aac2dda7e6edefbd4",
-  "note": "Watson 1.0.1: 새 exe에서 화면이 브라우저판으로 열리던 문제를 고쳤습니다. 새 exe가 필요합니다.",
-  "date": "2026-11-18",
-  "expires": "2027-03-18",
-  "sig": "oJuHQzh9tGND+bvEkaYx3wntW0/9YX3VaZcfoZIlSTZRY94Y8TApAwcR8xXWMa0KeHEGQMOm2/mwDqOLKDJWBA==",
-  "sig2": "QgAAAe8/H5nBUCO2IBvMiSt+BKhE+POwBzC6Zc8qV8BoKwnXjb3BstVNomYJ6iU/1Ep2h7iOup5sLLbQz7yuAA=="
+  "bundle": "bundle-1.0.2.zip",
+  "sha256": "d54d07378d841be5ccb8d27edcfe976a676b39715782536a6d57b9d6aae979e6",
+  "note": "Watson 1.0.2: 여러 PC 드라이브 동기화(설정 > 구글 계정), AI 오류 안내, 누가기록 첫 화면 빨라짐. exe는 1.0.1 그대로 씁니다.",
+  "date": "2026-12-01",
+  "expires": "2027-03-31",
+  "sig": "BunFrA1ryEXVe/l9jyn/6ZYDrSEABS8ZYVc94vry0M+RTjRZF1ip0M057/SJH0g+k2arg67/aeEbXWbfjPgnDQ==",
+  "sig2": "UhthbumUkXGld0gx6i/j0BnO4dElRlJ/bu8ofZNmiphn831VP/T+KS+WdstBC2bM5cxRk50Pp7sTlXPQpBikAQ=="
 }
