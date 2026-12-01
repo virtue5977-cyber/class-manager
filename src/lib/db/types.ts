@@ -100,6 +100,8 @@ export interface CounselingLogRec extends BaseRecord {
   time?: string
   /** 기록 종류(없으면 상담) */
   kind?: '상담' | '관찰'
+  /** 동기화 충돌 사본이면 원래 기록 id(spec §7.3) */
+  conflict_of?: string
 }
 
 export interface Seat {
@@ -336,6 +338,8 @@ export interface NoteRec extends BaseRecord {
   notice_date?: string
   /** 쪽 보기·여백·격자·확대·머리말·꼬리말(없으면 화면 너비 보기) */
   page?: NotePage
+  /** 동기화 충돌 사본이면 원래 노트 id(spec §7.3) */
+  conflict_of?: string
 }
 /** 노트 첨부(내용은 base64, 50MB까지) */
 export interface NoteFileRec extends BaseRecord {

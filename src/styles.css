@@ -1258,3 +1258,15 @@ details.help > p { margin: 4px 0 0; }
 .icon-btn.tree-twisty, .icon-btn.folder-twisty { min-width: 0; min-height: 0; }
 .result-icons .icon-btn { min-width: 0; min-height: 0; }
 .seat-tools button { min-width: 22px; min-height: 22px; }
+
+/* 여러 PC 동기화(S8): 사이드바 상태·처음 합치기 표·기기 목록 */
+.sync-status { font-size: 12px; color: var(--sub); padding: 0 8px; }
+.sync-status.ok::before { content: '●'; color: var(--c-green, #2f855a); margin-right: 4px; font-size: 10px; }
+.sync-status.err .link { color: var(--c-red); font-size: 12px; padding: 0; }
+.sync-status.warn .link { color: var(--c-yellow-ink, #9a6b12); font-size: 12px; padding: 0; }
+.sync-section { border-top: 1px solid var(--line); padding-top: 12px; }
+.sync-counts { border-collapse: collapse; width: min(360px, 100%); }
+.sync-counts th, .sync-counts td { padding: 4px 10px; border-bottom: 1px solid var(--line); text-align: right; }
+.sync-counts th[scope='row'] { text-align: left; font-weight: 500; }
+.sync-devices li { gap: 8px; align-items: center; flex-wrap: wrap; }
+.conflict-copies > ul { margin: 0; padding: 0; }

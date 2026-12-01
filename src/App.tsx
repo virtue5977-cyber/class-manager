@@ -20,6 +20,7 @@ import BackupBanner from './components/BackupBanner'
 import BrokenRowsBanner from './components/BrokenRowsBanner'
 import QuotaBanner from './components/QuotaBanner'
 import GoogleErrorBanner from './components/GoogleErrorBanner'
+import SyncBanners from './components/SyncBanners'
 import PinGate from './components/PinGate'
 import UpdateBanner from './components/UpdateBanner'
 import GoogleAutoSync from './components/GoogleAutoSync'
@@ -117,6 +118,7 @@ function AppMain(props: AppProps & { db: AppDB }) {
             <BrokenRowsBanner />
             <QuotaBanner />
             <GoogleErrorBanner />
+            <SyncBanners />
             <AppRoutes backupIterations={props.backupIterations} />
           </main>
           <WButton />

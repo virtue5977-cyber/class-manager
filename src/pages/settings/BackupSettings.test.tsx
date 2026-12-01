@@ -6,6 +6,18 @@ import { AppProviders } from '../../app/context'
 import { setupPassphrase, runBackup } from '../../lib/backup/service'
 import BackupSettings from './BackupSettings'
 import * as reloadMod from '../../lib/ui/reload'
+import { RESTORE_SYNC_CONFIRM } from '../../lib/sync/enable'
+import { setSyncState } from '../../lib/sync/state'
+
+const pauseLog = vi.hoisted(() => [] as string[])
+vi.mock('../../lib/sync/runner', async (orig) => {
+  const m = await orig<typeof import('../../lib/sync/runner')>()
+  return {
+    ...m,
+    pauseSync: async (r: string) => { pauseLog.push('pause:' + r); await m.pauseSync(r) },
+    resumeSync: (r: string) => { pauseLog.push('resume:' + r); m.resumeSync(r) },
+  }
+})
 
 // 복원 뒤 화면 새로 불러오기는 시험에서 막는다
 beforeEach(() => void vi.spyOn(reloadMod, 'reloadApp').mockImplementation(() => {}))
@@ -138,4 +150,80 @@ test('HTML판에서는 폴더를 고를 수 있어도 백업 파일 내려받기
   } finally {
     edition.single = false
   }
+})
+
+const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const confirmRe = new RegExp('^' + RESTORE_SYNC_CONFIRM.split('{date}').map(esc).join('\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}') + '$')
+
+test('동기화가 켜져 있으면 복원 전에 restoreSyncConfirm(백업 날짜)를 묻고, 취소하면 아무것도 바꾸지 않는다', async () => {
+  pauseLog.length = 0
+  const user = userEvent.setup()
+  const { db, folder, name, bytes } = await restoreSetup()
+  await setSyncState(db, { enabled: true, firstMergeDone: true })
+  const { newRecord } = await import('../../lib/db/records')
+  await db.classes.add(newRecord({ school_year: 2026, grade: 2, class_no: 7 }))
+  const fs = createMemoryFsAdapter(folder)
+  fs.nextFileToRead = { name, bytes }
+  renderWith(db, fs)
+  await user.click(screen.getByRole('button', { name: '백업 파일에서 복원' }))
+  await user.type(await screen.findByLabelText('백업 암호구'), '우리반암호구2026')
+  await user.click(screen.getByRole('button', { name: '복원 실행' }))
+  const ask = await screen.findByRole('group', { name: '복원 확인' })
+  expect(ask.querySelector('p')!.textContent).toMatch(confirmRe)
+  expect(pauseLog).toEqual(['pause:restore'])
+  await user.click(screen.getByRole('button', { name: '되돌리지 않기' }))
+  expect(await screen.findByText('복원하지 않았습니다.')).toBeInTheDocument()
+  expect(pauseLog).toEqual(['pause:restore', 'resume:restore'])
+  expect(await db.classes.count()).toBe(2)
+  expect((await folder.listFiles()).some((f) => f.startsWith('복원전_'))).toBe(false)
+})
+
+test('동기화가 켜져 있으면 확인한 뒤 복원(동기화를 멈춘 채로)', async () => {
+  pauseLog.length = 0
+  const user = userEvent.setup()
+  const { db, folder, name, bytes } = await restoreSetup()
+  await setSyncState(db, { enabled: true, firstMergeDone: true })
+  const fs = createMemoryFsAdapter(folder)
+  fs.nextFileToRead = { name, bytes }
+  renderWith(db, fs)
+  await user.click(screen.getByRole('button', { name: '백업 파일에서 복원' }))
+  await user.type(await screen.findByLabelText('백업 암호구'), '우리반암호구2026')
+  await user.click(screen.getByRole('button', { name: '복원 실행' }))
+  await user.click(await screen.findByRole('button', { name: '모든 PC에서 되돌리기' }))
+  expect(await screen.findByText('복원했습니다. 화면을 새로 불러옵니다.')).toBeInTheDocument()
+  expect(pauseLog).toEqual(['pause:restore', 'resume:restore'])
+})
+
+test('동기화가 꺼져 있으면 묻지 않는다(그래도 동기화는 멈췄다 푼다)', async () => {
+  pauseLog.length = 0
+  const user = userEvent.setup()
+  const { db, folder, name, bytes } = await restoreSetup()
+  const fs = createMemoryFsAdapter(folder)
+  fs.nextFileToRead = { name, bytes }
+  renderWith(db, fs)
+  await user.click(screen.getByRole('button', { name: '백업 파일에서 복원' }))
+  await user.type(await screen.findByLabelText('백업 암호구'), '우리반암호구2026')
+  await user.click(screen.getByRole('button', { name: '복원 실행' }))
+  expect(await screen.findByText('복원했습니다. 화면을 새로 불러옵니다.')).toBeInTheDocument()
+  expect(screen.queryByRole('group', { name: '복원 확인' })).toBeNull()
+  expect(pauseLog).toEqual(['pause:restore', 'resume:restore'])
+})
+
+test('이 PC 암호구 바꾸기에서 드라이브 열쇠 파일만 바뀌면 KEY_FILE_ONLY_TEXT를 보인다', async () => {
+  const { KEY_FILE_ONLY_TEXT } = await import('../../lib/sync/enable')
+  const { VaultRewrapContext } = await import('../../lib/vault/rewrapContext')
+  const user = userEvent.setup()
+  const db = createDb('test-' + crypto.randomUUID())
+  await setupPassphrase(db, '우리반암호구2026', { iterations: 1000 })
+  render(
+    <AppProviders db={db} fs={createMemoryFsAdapter()}>
+      <VaultRewrapContext.Provider value={async () => { throw new Error(KEY_FILE_ONLY_TEXT) }}>
+        <BackupSettings iterations={1000} />
+      </VaultRewrapContext.Provider>
+    </AppProviders>,
+  )
+  await user.type(screen.getByLabelText('새 암호구'), '새우리반암호구2026')
+  await user.type(screen.getByLabelText('암호구 확인'), '새우리반암호구2026')
+  await user.click(screen.getByRole('button', { name: '암호구 바꾸기' }))
+  expect(await screen.findByText(KEY_FILE_ONLY_TEXT)).toBeInTheDocument()
 })

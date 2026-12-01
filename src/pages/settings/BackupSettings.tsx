@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState, type FormEvent } from 'react'
 import { useBackupEvents, useDb, useFs } from '../../app/context'
 import type { BackupFolder } from '../../lib/fs/adapter'
 import type { SafetyTarget } from '../../lib/backup/service'
@@ -7,12 +7,10 @@ import { getCachedKey, getLastBackupAt, changePassphrase, restoreFromBytes, runB
 import { VaultRewrapContext } from '../../lib/vault/rewrapContext'
 import * as reload from '../../lib/ui/reload'
 import { edition } from '../../lib/update/update'
+import { pauseSync, resumeSync } from '../../lib/sync/runner'
+import { restoreSyncConfirm } from '../../lib/sync/enable'
+import { formatLocal } from '../../lib/sync/syncUi'
 
-const pad = (n: number) => String(n).padStart(2, '0')
-function formatLocal(iso: string): string {
-  const d = new Date(iso)
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 export default function BackupSettings({ iterations = PBKDF2_ITERATIONS }: { iterations?: number }) {
@@ -29,6 +27,12 @@ export default function BackupSettings({ iterations = PBKDF2_ITERATIONS }: { ite
   const [busy, setBusy] = useState(false)
   const [restoreFile, setRestoreFile] = useState<{ name: string; bytes: Uint8Array } | null>(null)
   const [restorePass, setRestorePass] = useState('')
+  /** 동기화가 켜져 있을 때 복원 확인(모든 PC가 그 백업으로 돌아간다) */
+  const [ask, setAsk] = useState<{ text: string; answer: (ok: boolean) => void } | null>(null)
+  // 묻는 중에 화면을 떠나면 '아니오'로 끝낸다(동기화 멈춤이 풀리도록)
+  const askRef = useRef(ask)
+  askRef.current = ask
+  useEffect(() => () => askRef.current?.answer(false), [])
 
   const refresh = useCallback(async () => {
     setHasKey(!!(await getCachedKey(db)))
@@ -121,14 +125,27 @@ export default function BackupSettings({ iterations = PBKDF2_ITERATIONS }: { ite
     e.preventDefault()
     if (!restoreFile) return
     run(async () => {
-      const r = await restoreFromBytes(db, restoreFile.bytes, restorePass, { safety: await safetyTarget() })
-      setRestoreFile(null)
-      setRestorePass('')
-      // 학급·명단·노트가 모두 바뀌었으니 화면을 새로 불러온다
-      setTimeout(() => reload.reloadApp(), 1200)
-      return r.warning ? `복원했습니다(${r.warning}). 화면을 새로 불러옵니다.` : '복원했습니다. 화면을 새로 불러옵니다.'
+      // 복원하는 동안 동기화를 멈춘다(복원은 도장 찍은 쓰기로 다음 동기화에 모든 PC로 간다, S6)
+      await pauseSync('restore')
+      try {
+        const syncOn = (await db.meta.get('sync'))?.enabled === true
+        const confirm = syncOn
+          ? (exportedAt: string) => new Promise<boolean>((answer) => setAsk({ text: restoreSyncConfirm(formatLocal(exportedAt)), answer }))
+          : undefined
+        const r = await restoreFromBytes(db, restoreFile.bytes, restorePass, { safety: await safetyTarget(), confirm })
+        if (r.cancelled) return '복원하지 않았습니다.'
+        setRestoreFile(null)
+        setRestorePass('')
+        // 학급·명단·노트가 모두 바뀌었으니 화면을 새로 불러온다
+        setTimeout(() => reload.reloadApp(), 1200)
+        return r.warning ? `복원했습니다(${r.warning}). 화면을 새로 불러옵니다.` : '복원했습니다. 화면을 새로 불러옵니다.'
+      } finally {
+        setAsk(null)
+        resumeSync('restore')
+      }
     })
   }
+  const answer = (ok: boolean) => { ask?.answer(ok); setAsk(null) }
 
   return (
     <div className="card stack settings-card">
@@ -200,6 +217,15 @@ export default function BackupSettings({ iterations = PBKDF2_ITERATIONS }: { ite
               백업 암호구
               <input type="password" value={restorePass} onChange={(e) => setRestorePass(e.target.value)} autoComplete="current-password" />
             </label>
+            {ask && (
+              <div className="stack confirm-inline" role="group" aria-label="복원 확인">
+                <p className="warn">{ask.text}</p>
+                <div className="row">
+                  <button type="button" className="danger" onClick={() => answer(true)}>모든 PC에서 되돌리기</button>
+                  <button type="button" onClick={() => answer(false)}>되돌리지 않기</button>
+                </div>
+              </div>
+            )}
             <div className="row">
               <button type="submit" disabled={busy}>
                 복원 실행

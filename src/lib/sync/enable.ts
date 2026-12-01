@@ -450,6 +450,10 @@ const RECOVERY_PENDING = 'recoveryCodePending'
 export async function recoveryCodePending(db: AppDB): Promise<boolean> {
   return !!(await db.device_local.get(RECOVERY_PENDING))
 }
+/** 새 복구 코드를 만들어 vault에 저장하기 직전(S8 '복구 코드 다시 만들기'): 보이기 전에 멈추면 다시 만들기를 권한다. */
+export async function markRecoveryPending(db: AppDB): Promise<void> {
+  await db.device_local.put({ id: RECOVERY_PENDING, value: new Date().toISOString() })
+}
 /** 화면이 새 복구 코드를 보였다(인쇄·저장·확인 누름). */
 export async function markRecoveryShown(db: AppDB): Promise<void> {
   await db.device_local.delete(RECOVERY_PENDING)

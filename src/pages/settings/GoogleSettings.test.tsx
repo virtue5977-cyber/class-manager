@@ -154,3 +154,41 @@ test('설명은 지금 되는 것(캘린더)만 말한다', async () => {
   expect(screen.queryByText(/드라이브/)).toBeNull()
   expect(screen.getByText(/구글 계정을 연결합니다\. 캘린더도 연결하면/)).toBeInTheDocument()
 })
+
+test('연결돼 있고 exe 열쇠(세션)가 있으면 여러 PC 동기화 칸이 보인다, 웹(세션 없음)에서는 없다', async () => {
+  const { VaultSessionContext } = await import('../../lib/vault/rewrapContext')
+  fakeDesktop({ connected: true, email: 'a@example.com', scopes: BASE_SCOPES })
+  const db = createDb('test-' + crypto.randomUUID())
+  const session = { dek: new Uint8Array(32), keyId: 'k', dbName: db.name, current: () => ({}), store: async () => true, status: async () => ({ state: 'ok' }), reopen: () => {} }
+  const r = render(
+    <MemoryRouter>
+      <AppProviders db={db} fs={createMemoryFsAdapter()}>
+        <VaultSessionContext.Provider value={session as never}>
+          <GoogleSettings />
+        </VaultSessionContext.Provider>
+      </AppProviders>
+    </MemoryRouter>,
+  )
+  expect(await screen.findByRole('heading', { name: '여러 PC 동기화' })).toBeInTheDocument()
+  r.unmount()
+  setup()
+  await screen.findByText(/a@example\.com/)
+  expect(screen.queryByRole('heading', { name: '여러 PC 동기화' })).toBeNull()
+})
+
+test('연결되지 않았으면 세션이 있어도 동기화 칸이 없다', async () => {
+  const { VaultSessionContext } = await import('../../lib/vault/rewrapContext')
+  fakeDesktop({})
+  const db = createDb('test-' + crypto.randomUUID())
+  render(
+    <MemoryRouter>
+      <AppProviders db={db} fs={createMemoryFsAdapter()}>
+        <VaultSessionContext.Provider value={{ dek: new Uint8Array(32), keyId: 'k', dbName: db.name } as never}>
+          <GoogleSettings />
+        </VaultSessionContext.Provider>
+      </AppProviders>
+    </MemoryRouter>,
+  )
+  await screen.findByRole('button', { name: '구글로 시작' })
+  expect(screen.queryByRole('heading', { name: '여러 PC 동기화' })).toBeNull()
+})

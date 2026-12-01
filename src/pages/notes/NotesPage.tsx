@@ -59,7 +59,11 @@ export default function NotesPage({ today = toYmd(new Date()) }: { today?: strin
   const [drag, setDrag] = useState<{ kind: 'note' | 'folder'; id: string }>()
   const [drop, setDrop] = useState<{ kind: 'into' | 'line' | 'end'; id?: string; after?: boolean }>()
   const listRef = useRef<HTMLUListElement>(null)
-  const tree = useMemo(() => folderTree(folders, notes), [folders, notes])
+  /** 동기화 충돌 사본(conflict_of)은 '충돌 사본' 묶음으로 모은다(보통 목록에서는 뺀다) */
+  const copies = useMemo(() => notes.filter((n) => typeof n.conflict_of === 'string'), [notes])
+  const [copiesOpen, setCopiesOpen] = useState(() => params.get('group') === 'conflict')
+  useEffect(() => { if (params.get('group') === 'conflict') setCopiesOpen(true) }, [params])
+  const tree = useMemo(() => folderTree(folders, copies.length ? notes.filter((n) => typeof n.conflict_of !== 'string') : notes), [folders, notes, copies])
   const fAct = async (fn: () => Promise<unknown>) => {
     try {
       setFmsg(undefined)
@@ -268,6 +272,21 @@ export default function NotesPage({ today = toYmd(new Date()) }: { today?: strin
               shown.map((n) => noteRow(n))
             ) : (
               <>
+                {copies.length > 0 && (
+                  <li key="conflict-group" className="folder-item tree-row conflict-group" style={{ paddingLeft: 4 }}>
+                    <button type="button" className="icon-btn folder-twisty tree-twisty" aria-hidden="true" tabIndex={-1} onClick={() => setCopiesOpen((o) => !o)}><Icon name={copiesOpen ? 'chevronDown' : 'chevronRight'} size={14} /></button>
+                    <button type="button" className="folder-name" aria-label={`충돌 사본 묶음(노트 ${copies.length}개)`} aria-expanded={copiesOpen} title="두 PC에서 같은 노트를 고쳐 진 쪽을 남긴 사본입니다. 확인한 뒤 필요 없는 것을 지우세요." onClick={() => setCopiesOpen((o) => !o)}>
+                      충돌 사본 <span className="muted">{copies.length}</span>
+                    </button>
+                  </li>
+                )}
+                {copies.length > 0 && copiesOpen && (
+                  <li key="conflict-copies" className="conflict-copies">
+                    <ul className="plain" role="group" aria-label="충돌 사본">
+                      {copies.map((n) => noteRow(n, 1))}
+                    </ul>
+                  </li>
+                )}
                 {folderRows(tree.folders, 0)}
                 {tree.notes.map((n) => noteRow(n))}
               </>

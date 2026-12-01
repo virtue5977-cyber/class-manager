@@ -6,6 +6,7 @@ import { useClasses } from '../pages/common/useClasses'
 import RecentChats from './RecentChats'
 import Nav, { SettingsNav } from './Nav'
 import { useBadges } from '../lib/ui/badges'
+import SyncStatus from './SyncStatus'
 
 /** 사이드바 머리: Watson / 학교명 / 학년도·반(학급이 여럿이면 고르기). */
 function Brand() {
@@ -43,6 +44,7 @@ export default function Sidebar() {
       <Nav badges={badges} />
       <RecentChats />
       <div className="side-bottom">
+        <SyncStatus />
         <SettingsNav />
         <div className="version">{`v${__APP_VERSION__}`}</div>
       </div>

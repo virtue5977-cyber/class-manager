@@ -231,6 +231,8 @@ export interface RestoreResult {
   /** 복원 직전 안전 백업에서 손상되어 뺀 첨부 수 */
   safetySkipped: number
   warning?: string
+  /** confirm이 거절했다(아무것도 바꾸지 않음) */
+  cancelled?: boolean
 }
 
 /**
@@ -241,11 +243,13 @@ export async function restoreFromBytes(
   db: AppDB,
   bytes: Uint8Array,
   passphrase: string,
-  opts: { safety?: SafetyTarget; now?: Date } = {},
+  opts: { safety?: SafetyTarget; now?: Date; confirm?: (exportedAt: string) => boolean | Promise<boolean> } = {},
 ): Promise<RestoreResult> {
   const { header, headerBytes, iv, ciphertext } = decodeBackupFile(bytes)
   const key = await deriveKey(passphrase, header.salt, header.iterations)
   const snapshot = validateSnapshot(parseSnapshot(await decrypt(key, iv, ciphertext, headerBytes)))
+  // 동기화가 켜져 있으면 화면이 백업 날짜로 확인받는다(S8, restoreSyncConfirm). 아니라면 아무것도 쓰지 않는다.
+  if (opts.confirm && !(await opts.confirm(snapshot.exportedAt))) return { safetySkipped: 0, cancelled: true }
   const safetySkipped = await writeSafetyBackup(db, opts.safety, opts.now ?? new Date())
   await importSnapshot(db, snapshot)
   return safetySkipped > 0 ? { safetySkipped, warning: `복원 전 안전 백업에서 첨부 ${safetySkipped}개가 손상되어 빠졌습니다` } : { safetySkipped }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useContext, useEffect, useState } from 'react'
 import { useDb, useFs } from '../../app/context'
 import { normStatus, ensureGoogleClient, getGoogle, hasCalendar, lastGoogleSync, syncGoogle, APP_CALENDAR_NAME, BASE_SCOPES, CALENDAR_SCOPES, type GoogleStatus } from '../../lib/google/google'
 import { clearGoogleError, describeGoogleError, readGoogleError, recordGoogleError, type GoogleSyncError } from '../../lib/google/syncError'
@@ -6,6 +6,8 @@ import { withGoogleLock } from '../../lib/google/runner'
 import { BUILTIN_GOOGLE_CLIENT } from '../../lib/google/client-config'
 import { getCurrentClassId } from '../../lib/roster/roster'
 import { toYmd } from '../../lib/schoolDays'
+import { VaultSessionContext } from '../../lib/vault/rewrapContext'
+import SyncSection from './SyncSection'
 
 const errText = (e: unknown) => String(e instanceof Error ? e.message : e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
 
@@ -13,6 +15,7 @@ export default function GoogleSettings() {
   const db = useDb()
   const fs = useFs()
   const g = getGoogle()
+  const session = useContext(VaultSessionContext)
   const [st, setSt] = useState<GoogleStatus>()
   const [last, setLast] = useState<string | null>(null)
   const [lastErr, setLastErr] = useState<GoogleSyncError | null>(null)
@@ -138,6 +141,8 @@ export default function GoogleSettings() {
             </div>
           </details>
           {calendar && <p className="muted">앱을 켤 때마다 저절로 동기화합니다. 실패하면 홈 위쪽에 알려 드립니다.</p>}
+          {/* 여러 PC 동기화: 설치형의 암호화 자료(열린 열쇠)와 구글 연결이 있어야 한다 */}
+          {connected && session && <SyncSection />}
         </>
       )}
       {msg && <p role="status">{msg}</p>}
