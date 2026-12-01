@@ -23,6 +23,7 @@ import GoogleErrorBanner from './components/GoogleErrorBanner'
 import PinGate from './components/PinGate'
 import UpdateBanner from './components/UpdateBanner'
 import GoogleAutoSync from './components/GoogleAutoSync'
+import SyncRunner from './app/SyncRunner'
 import SettingsPage from './pages/settings/SettingsPage'
 import ClassPage, { CLASS_SUBS, type ClassSub } from './pages/class/ClassPage'
 import AttendancePage from './pages/attendance/AttendancePage'
@@ -105,6 +106,7 @@ function AppMain(props: AppProps & { db: AppDB }) {
           <Shortcuts />
           <FlushOnLeave />
           <StartupTasks />
+          <SyncRunner />
           <Sidebar />
           <main className="content" id="main" tabIndex={-1}>
             <HideNamesBar />
