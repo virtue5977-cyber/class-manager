@@ -210,7 +210,7 @@ export async function migrate(opts: {
    * 풀리지 않는 행(손상)은 미들웨어가 읽기에서 빼므로 복사되지 않는다. 풀리지 않는 첨부는 메타 행만 옮긴다(동기화가 드라이브에서 다시 받는다).
    */
   fromVault?: boolean
-}): Promise<{ newName: string; counts: Record<string, number>; filesWithoutContent: number }> {
+}): Promise<{ newName: string; counts: Record<string, number>; filesWithoutContent: number; droppedRows: number }> {
   const { oldDb, newDb } = opts
   const size = opts.batch ?? BATCH
   if (!newDb.isVault) throw new Error('새 DB가 암호화 DB가 아닙니다.')
@@ -298,7 +298,10 @@ export async function migrate(opts: {
     })
     counts[t] = n
   }
-  return { newName: newDb.name, counts, filesWithoutContent }
+  // 암호화 DB에서: 원시 행 수 − 읽혀 옮긴 행 수 = 풀리지 않아(손상) 빠진 행(device_local은 거부 키를 일부러 빼므로 세지 않는다)
+  let droppedRows = 0
+  if (vaultSrc) for (const t of COPY_ORDER) if (t !== 'device_local') droppedRows += Math.max(0, totals[t] - (counts[t] ?? 0))
+  return { newName: newDb.name, counts, filesWithoutContent, droppedRows }
 }
 
 /** 신고서 id 계획. 암호화 DB(1.0 이후)는 이미 결정적 id라 그대로 둔다(동기화 id가 바뀌면 안 된다). */

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import Dexie from 'dexie'
-import { describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import type { AppDB } from '../db/schema'
 import { openVaultDb } from '../vault/vaultDb'
 import { markComplete } from '../vault/migrate'
@@ -10,6 +10,7 @@ import { getCachedKey, runBackup, storeBackupKey, restoreFromBytes } from '../ba
 import { createMemoryFolder } from '../fs/memory'
 import type { PublicVault } from '../desktop/bridge'
 import { createDriveStore, type DriveStore } from './driveStore'
+import { rawWrite } from '../vault/middleware'
 import { fakeDrive, type FakeDrive } from './fakeDrive'
 import { getSyncState, isDirty, setSyncState } from './state'
 import { syncOnce } from './syncOnce'
@@ -17,9 +18,23 @@ import { createClass, saveStudent, emptyStudent } from '../roster/roster'
 import { createNote, attachFile, readFile } from '../notes/notes'
 import { saveAttendance } from '../attendance/attendance'
 import {
+  markRecoveryShown, recoveryCodePending, restoreSyncConfirm, RECREATE_KEY_TEXT, RESTORE_SYNC_CONFIRM,
   applyNewPass, checkKeyChange, disconnect, enableSync, firstMerge, recreateKeyFile, removeDevice, replaceWithDrive, rewrapKeyFile,
-  ENABLE_ERROR_TEXT, NO_ROOT_TEXT, OLD_BACKUP_NOTICE, type EnableResult, type VaultAccess,
+  ENABLE_ERROR_TEXT, NO_ROOT_TEXT, OLD_BACKUP_NOTICE, type EnableResult, type ReplaceResult, type VaultAccess,
 } from './enable'
+
+const hooks = vi.hoisted(() => ({ failSetSync: null as null | ((name: string, patch: Record<string, unknown>) => boolean) }))
+vi.mock('./state', async (orig) => {
+  const m = await orig<typeof import('./state')>()
+  return {
+    ...m,
+    setSyncState: async (db: AppDB, patch: Parameters<typeof m.setSyncState>[1]) => {
+      if (hooks.failSetSync?.(db.name, patch as Record<string, unknown>)) throw new Error('상태 저장 실패(가상)')
+      return m.setSyncState(db, patch)
+    },
+  }
+})
+afterEach(() => { hooks.failSetSync = null })
 
 const ITER = 100_000
 const PASS_A = '가상교사암호구A-2026'
@@ -87,6 +102,7 @@ async function seed(p: PC, label: string) {
 }
 
 const exists = (name: string) => Dexie.exists(name)
+const done = (r: ReplaceResult) => { if (r.kind !== 'done') throw new Error(r.code); return r.sync }
 const kindOf = (r: EnableResult) => r.kind
 
 describe('enableSync — 첫 PC', () => {
@@ -163,12 +179,12 @@ describe('enableSync — 두 번째 PC', () => {
     const r = await enable(b)
     expect(r.kind).toBe('second-same-key')
     if (r.kind !== 'second-same-key') return
-    expect(r.counts).toEqual({ local: { classes: 1, students: 1, records: 0, notes: 0 }, drive: { classes: 1, students: 1, records: 0, notes: 0 } })
+    expect(r.counts).toEqual({ local: { classes: 1, students: 1, records: 0, notes: 0 }, drive: { classes: 1, students: 1, records: 0, notes: 0 }, skipped: [] })
     expect(r.passChanged).toBe(false)
     expect(b.stored).toHaveLength(0)
     const st = await getSyncState(b.db)
     expect(st).toMatchObject({ enabled: true, firstMergeDone: false })
-    const res = await firstMerge({ db: b.db, dek: b.dek, keyId: b.keyId, store: w.store, deviceName: 'B', appVersion: '1.0.2', choice: 'merge' })
+    const res = done(await firstMerge({ db: b.db, dek: b.dek, keyId: b.keyId, store: w.store, deviceName: 'B', appVersion: '1.0.2', choice: 'merge' }))
     expect(res.ok).toBe(true)
     expect((await b.db.classes.toArray()).filter((c) => !c.deleted)).toHaveLength(2)
     expect((await getSyncState(b.db)).firstMergeDone).toBe(true)
@@ -198,8 +214,8 @@ describe('enableSync — 두 번째 PC', () => {
     expect(r.recoveryCode).toMatch(/^[2-9A-Z]{5}(-[2-9A-Z]{5}){4}$/)
     expect(r.oldDeleted).toBe(true)
     expect(r.notice).toBe(OLD_BACKUP_NOTICE)
-    expect(r.counts.local).toEqual({ classes: 1, students: 1, records: 0, notes: 1 })
-    expect(r.counts.drive!.classes).toBe(1)
+    expect(r.counts!.local).toEqual({ classes: 1, students: 1, records: 0, notes: 1 })
+    expect(r.counts!.drive!.classes).toBe(1)
     // vault는 새 keyId·새 DB, pass는 드라이브 암호구로 풀린다
     expect(b.stored).toHaveLength(1)
     const v = b.stored[0]
@@ -220,7 +236,7 @@ describe('enableSync — 두 번째 PC', () => {
     expect((await getCachedKey(ndb))!.salt).toEqual(fromBase64(v.pass.salt))
     expect(await getSyncState(ndb)).toMatchObject({ enabled: true, firstMergeDone: false })
     // 처음 합치기(합치기) → 양쪽 자료
-    const res = await firstMerge({ db: ndb, dek: a.dek, keyId: a.keyId, store: w.store, deviceName: 'B', appVersion: '1.0.2', choice: 'merge' })
+    const res = done(await firstMerge({ db: ndb, dek: a.dek, keyId: a.keyId, store: w.store, deviceName: 'B', appVersion: '1.0.2', choice: 'merge' }))
     expect(res.ok).toBe(true)
     expect((await ndb.classes.toArray()).filter((c) => !c.deleted)).toHaveLength(2)
     ndb.close()
@@ -280,7 +296,7 @@ describe('enableSync — 두 번째 PC', () => {
     const b = await w.pc('B', PASS_B, { storeFails: 'before', statusFails: true })
     await seed(b, 'B')
     const r = await enable(b, { drivePass: PASS_A })
-    expect(r).toEqual({ kind: 'error', code: 'store-uncertain' })
+    expect(r).toMatchObject({ kind: 'error', code: 'store-uncertain', reopen: true })
     expect(await exists(dbNameFor(a.keyId))).toBe(true) // 완료된 새 DB(vault가 가리킬 수도 있다)
     expect(await exists(b.db.name)).toBe(true)
     // vault는 여전히 옛 것(저장 안 됨) → 다시 켜기: 남은 새 DB(옛 DB에서 만든 표시)를 지우고 다시 복사
@@ -388,7 +404,7 @@ describe('처음 합치기 — replace', () => {
     const ndb = openVaultDb(r.dbName, a.dek)
     await ndb.open()
     const folder = createMemoryFolder()
-    const res = await firstMerge({ db: ndb, dek: a.dek, keyId: a.keyId, store: w.store, deviceName: 'B', appVersion: '1.0.2', choice: 'replace', safety: { folder } })
+    const res = done(await firstMerge({ db: ndb, dek: a.dek, keyId: a.keyId, store: w.store, deviceName: 'B', appVersion: '1.0.2', choice: 'replace', safety: { folder } }))
     expect(res.ok).toBe(true)
     expect([...folder.files.keys()]).toHaveLength(1)
     expect([...folder.files.keys()][0]).toMatch(/^복원전_/)
@@ -428,7 +444,7 @@ describe('처음 합치기 — replace', () => {
     const res0 = await syncOnce({ ...p, now: () => new Date() })
     expect(res0.error).toBe('stale-self')
     const folder = createMemoryFolder()
-    const res = await replaceWithDrive({ ...p, safety: { folder } })
+    const res = done(await replaceWithDrive({ ...p, safety: { folder } }))
     expect(res.ok).toBe(true)
     expect(res.uploaded).toBe(1)
     expect((await ndb.classes.toArray()).map((c) => c.id).sort()).toEqual((await a.db.classes.toArray()).map((c) => c.id).sort())
@@ -528,5 +544,157 @@ describe('동기화 중 복원(§4.5)', () => {
     expect(await isDirty(a.db)).toBe(true)
     const res = await syncOnce({ db: a.db, dek: a.dek, keyId: a.keyId, store: w.store, now: () => new Date(), deviceName: 'A', appVersion: '1.0.2' })
     expect(res.uploaded).toBe(1)
+  })
+})
+
+/** a와 같은 열쇠(DEK·keyId·암호구)를 가진 새 PC(자료 없음). */
+async function sameKeyPC(w: ReturnType<typeof world>, a: PC, name: string): Promise<PC> {
+  const b0 = await w.pc(name, PASS_A)
+  const db = openVaultDb(`pc-${name}-same-${crypto.randomUUID()}`, a.dek)
+  await db.open()
+  await markComplete(db, a.dek, a.keyId)
+  const salt = fromBase64(a.vault.now().pass.salt)
+  await storeBackupKey(db, { salt, iter: ITER, raw: await passKeyRaw(PASS_A, salt, ITER) })
+  return { ...b0, db, dek: a.dek, keyId: a.keyId, vault: { ...b0.vault, now: () => a.vault.now(), current: () => a.vault.now() } }
+}
+const fm = (p: PC, w: ReturnType<typeof world>, choice: 'merge' | 'replace', safety?: Parameters<typeof firstMerge>[0]['safety']) =>
+  firstMerge({ db: p.db, dek: p.dek, keyId: p.keyId, store: w.store, deviceName: p.name, appVersion: '1.0.2', choice, ...(safety ? { safety } : {}) })
+const sync = (p: PC, w: ReturnType<typeof world>) => syncOnce({ db: p.db, dek: p.dek, keyId: p.keyId, store: w.store, now: () => new Date(), deviceName: p.name, appVersion: '1.0.2' })
+
+describe('S6 fix round 1', () => {
+  test('C1: vault 저장 뒤 단계가 실패해도 던지지 않고 recoveryCode·reopen·warnings를 돌려준다', async () => {
+    const w = world()
+    const a = await w.pc('A', PASS_A)
+    await enable(a)
+    const b = await w.pc('B', PASS_B)
+    await seed(b, 'B')
+    hooks.failSetSync = (name, patch) => name === dbNameFor(a.keyId) && patch.enabled === true
+    const r = await enable(b, { drivePass: PASS_A })
+    expect(r.kind).toBe('second-rekeyed')
+    if (r.kind !== 'second-rekeyed') return
+    expect(r.recoveryCode).toMatch(/^[2-9A-Z]{5}(-[2-9A-Z]{5}){4}$/)
+    expect(r.reopen).toBe(true)
+    expect(r.warnings).toContain('sync-state')
+    expect(b.stored).toHaveLength(1)
+  })
+
+  test('I3: store-uncertain도 recoveryCode·reopen을 주고, 새 DB에 "복구 코드를 아직 못 보임" 표시를 남긴다', async () => {
+    const w = world()
+    const a = await w.pc('A', PASS_A)
+    await enable(a)
+    const b = await w.pc('B', PASS_B, { storeFails: 'before', statusFails: true })
+    const r = await enable(b, { drivePass: PASS_A })
+    expect(r).toMatchObject({ kind: 'error', code: 'store-uncertain', reopen: true, dbName: dbNameFor(a.keyId) })
+    if (r.kind !== 'error') return
+    expect(r.recoveryCode).toMatch(/^[2-9A-Z]{5}(-[2-9A-Z]{5}){4}$/)
+    const ndb = openVaultDb(dbNameFor(a.keyId), a.dek)
+    await ndb.open()
+    expect(await recoveryCodePending(ndb)).toBe(true)
+    ndb.close()
+  })
+
+  test('I3: 다시 암호화한 새 DB의 표시는 markRecoveryShown으로 지운다', async () => {
+    const w = world()
+    const a = await w.pc('A', PASS_A)
+    await enable(a)
+    const b = await w.pc('B', PASS_B)
+    const r = await enable(b, { drivePass: PASS_A })
+    if (r.kind !== 'second-rekeyed') throw new Error('rekey expected')
+    const ndb = openVaultDb(r.dbName, a.dek)
+    await ndb.open()
+    expect(await recoveryCodePending(ndb)).toBe(true)
+    expect(await recoveryCodePending(a.db)).toBe(false)
+    await markRecoveryShown(ndb)
+    expect(await recoveryCodePending(ndb)).toBe(false)
+    ndb.close()
+  })
+
+  test('I1: 받기만 하고 다시 올리지 않은 PC의 옛 살아 있는 사본이 더 늦은 지움을 이기지 않는다(개수·replace·merge)', async () => {
+    const w = world()
+    const a = await w.pc('A', PASS_A)
+    const { c } = await seed(a, 'A')
+    await enable(a)
+    const b = await sameKeyPC(w, a, 'B')
+    expect(kindOf(await enable(b))).toBe('second-same-key')
+    done(await fm(b, w, 'merge')) // B의 스냅숏에 c가 살아 있다
+    const cur = (await a.db.classes.get(c.id))!
+    await new Promise((r) => setTimeout(r, 5))
+    await a.db.classes.put({ ...cur, deleted: true })
+    expect((await sync(a, w)).uploaded).toBe(1)
+    const rb = await sync(b, w)
+    expect(rb.uploaded).toBe(0) // 받기만 했다: B의 스냅숏에는 아직 c가 살아 있다
+    expect((await b.db.classes.get(c.id))!.deleted).toBe(true)
+
+    const c1 = await sameKeyPC(w, a, 'C')
+    const r1 = await enable(c1)
+    if (r1.kind !== 'second-same-key') throw new Error('same key expected')
+    expect(r1.counts.drive!.classes).toBe(0)
+    done(await fm(c1, w, 'replace', { folder: createMemoryFolder() }))
+    expect((await c1.db.classes.get(c.id))?.deleted).toBe(true)
+
+    const c2 = await sameKeyPC(w, a, 'D')
+    expect(kindOf(await enable(c2))).toBe('second-same-key')
+    done(await fm(c2, w, 'merge'))
+    expect((await c2.db.classes.get(c.id))?.deleted).toBe(true)
+  })
+
+  test('I2: 열 수 없는 다른 기기 자료가 있으면 개수에 skipped, replace는 거절(아무것도 안 바뀜)', async () => {
+    const w = world()
+    const a = await w.pc('A', PASS_A)
+    await seed(a, 'A')
+    await enable(a)
+    const b = await sameKeyPC(w, a, 'B')
+    await enable(b)
+    done(await fm(b, w, 'merge'))
+    const bId = (await getSyncState(b.db)).deviceId
+    for (const f of w.d.files.values()) if (f.appProperties.deviceId === bId) f.bytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])
+    const c = await sameKeyPC(w, a, 'C')
+    await seed(c, 'B')
+    const r = await enable(c)
+    if (r.kind !== 'second-same-key') throw new Error('same key expected')
+    expect(r.counts.skipped.map((x) => x.deviceId)).toEqual([bId])
+    const folder = createMemoryFolder()
+    const res = await fm(c, w, 'replace', { folder })
+    expect(res).toMatchObject({ kind: 'error', code: 'peer-unreadable' })
+    if (res.kind === 'error') expect(res.skipped.map((x) => x.deviceId)).toEqual([bId])
+    expect(folder.files.size).toBe(0)
+    expect((await c.db.students.toArray()).map((s) => s.name)).toEqual(['가상학생B'])
+  })
+
+  test('M2: 드라이브에서 못 지워도 기기 id는 그대로라 다시 켜면 같은 기기 파일을 쓴다', async () => {
+    const w = world()
+    const a = await w.pc('A', PASS_A)
+    await enable(a)
+    const id = (await getSyncState(a.db)).deviceId
+    const root = (await getSyncState(a.db)).rootId!
+    w.d.failNext({ status: 0 }, 1)
+    expect((await disconnect({ db: a.db, store: w.store })).remoteDeleted).toBe(false)
+    expect((await getSyncState(a.db)).deviceId).toBe(id)
+    const again = await enable(a)
+    expect(again).toMatchObject({ kind: 'second-same-key' })
+    done(await fm(a, w, 'merge'))
+    expect((await w.store.listDevices(root)).map((d) => d.deviceId)).toEqual([id])
+  })
+
+  test('M3/M5: 문구', () => {
+    expect(RECREATE_KEY_TEXT).toContain('다른 PC')
+    expect(RECREATE_KEY_TEXT).toContain('다시 암호화')
+    expect(RESTORE_SYNC_CONFIRM).toContain('{date}')
+    const t = restoreSyncConfirm('2026-11-20 09:00')
+    expect(t).toContain('2026-11-20 09:00')
+    expect(t).toContain('다른 PC')
+    expect(t).toContain('지워')
+  })
+
+  test('풀리지 않는 행은 다시 암호화 결과에 개수로 알린다', async () => {
+    const w = world()
+    const a = await w.pc('A', PASS_A)
+    await enable(a)
+    const b = await w.pc('B', PASS_B)
+    await seed(b, 'B')
+    await rawWrite(b.db, [b.db.classes], () => b.db.classes.put({ id: 'broken-1', updated_at: '2026-01-01T00:00:00.000Z', deleted: false, _enc: new Uint8Array([1, 9, 9, 9]) } as never))
+    const r = await enable(b, { drivePass: PASS_A })
+    if (r.kind !== 'second-rekeyed') throw new Error('rekey expected: ' + JSON.stringify(r))
+    expect(r.dropped).toEqual({ rows: 1, files: 0 })
   })
 })

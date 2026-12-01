@@ -629,6 +629,20 @@ describe('S6: 동기화와 열쇠', () => {
     expect(vault.store).not.toHaveBeenCalled()
   })
 
+  test('M4: 드라이브 열쇠 파일은 바꿨는데 이 PC 저장이 실패하면 다른 PC가 새 암호구를 묻는다고 알린다', async () => {
+    const user = userEvent.setup()
+    const v = await makeVault()
+    const { d, store, root } = await syncWorld(v)
+    fakeDesktop(async () => ({ state: 'ok', dekB64: v.payload.dekB64, vault: v.vault }), { store: async () => { throw new Error('저장 실패(가상)') } })
+    ;(window as { desktop?: { google?: unknown } }).desktop!.google = d
+    render(<VaultGate>{() => <SyncRewrapper />}</VaultGate>)
+    await screen.findByText(`세션 ${v.vault.keyId}`)
+    await user.click(await screen.findByRole('button', { name: '바꾸기' }))
+    const btn = await screen.findByRole('button', { name: /^실패/ })
+    expect(btn.textContent).toContain('다른 PC')
+    expect((await store.readKeyFile(root))!.updatedAt).not.toBe('2026-01-01T00:00:00.000Z')
+  })
+
   test('다시 암호화 뒤 처음 열면 rekey 표시의 옛 DB를 지운다', async () => {
     const v = await makeVault()
     const old = new AppDB('watson-' + 'f'.repeat(8), { vault: true })

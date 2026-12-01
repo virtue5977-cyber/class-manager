@@ -24,6 +24,16 @@ export function winner<T extends SyncRow>(a: T, b: T): T {
   return rank(b, a) > 0 ? b : a
 }
 
+/**
+ * 다른 기기들이 낸 같은 행의 판끼리 고를 때(이 PC의 base·로컬과 견주는 게 아님): updated_at 늦음 > 살아 있음 > (동률) winner.
+ * winner(살아 있음 먼저)를 쓰면, 지움을 받기만 하고 다시 올리지 않은 기기의 옛 살아 있는 사본이 더 늦은 지움을 이겨
+ * 지운 행이 되살아난다. 로컬 대 받은 값의 진짜 충돌(양쪽 다 base에서 바뀜)에는 winner를 쓴다.
+ */
+export function newestPeer<T extends SyncRow>(a: T, b: T): T {
+  if (a.updated_at !== b.updated_at) return b.updated_at > a.updated_at ? b : a
+  return winner(a, b)
+}
+
 export interface Decision {
   action: 'keep' | 'take' | 'conflict'
   value: SyncRow | undefined

@@ -4,7 +4,7 @@ import type { AppDB } from '../db/schema'
 import type { NoteFileRec } from '../db/types'
 import { SYNC_TABLES, syncableRow } from './tables'
 import { rowHash, syncKeyFrom } from './hash'
-import { bump, decide, dedupe, type SyncRow } from './merge'
+import { bump, decide, dedupe, newestPeer, type SyncRow } from './merge'
 import { buildWsync, openFile, openWsync, sealFile, type Snapshot } from './wsync'
 import type { DeviceEntry, DriveStore } from './driveStore'
 import {
@@ -248,7 +248,22 @@ async function mergeRemotes(db: AppDB, key: Uint8Array, remotes: Remote[], wasDi
           if (res.copy) apply(res.copy) // 사본도 받은 행처럼 판정(이미 있거나 정리된 사본을 다시 만들지 않게)
         }
       }
-      remoteLists.forEach((rows, i) => { for (const R of rows) apply(R, seenMe[i]) })
+      // 이 PC에 행도 base도 없는 id(새 PC 등): 기기들의 판끼리는 newestPeer로 하나만 고른다(옛 살아 있는 사본이 늦은 지움을 이기지 않게).
+      const pick = new Map<string, SyncRow>()
+      for (const rows of remoteLists) {
+        for (const R of rows) {
+          if (local.has(R.id) || bases.has(R.id)) continue
+          const c = pick.get(R.id)
+          pick.set(R.id, c ? newestPeer(c, R) : R)
+        }
+      }
+      remoteLists.forEach((rows, i) => {
+        for (const R of rows) {
+          const only = pick.get(R.id)
+          if (only && only !== R) continue
+          apply(R, seenMe[i])
+        }
+      })
 
       if (t === 'report_attendance' && attWinner.size > 0) {
         // 하드 삭제된 출결을 가리키는 연결: 지움 표시하고 이긴 출결로 다시 잇는다(도장은 자료만으로: 둘 중 늦은 것+1ms).

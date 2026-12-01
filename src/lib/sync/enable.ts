@@ -17,7 +17,7 @@ import { getSyncState, markBase, setSyncState, syncErrorCode, type SyncErrorCode
 import { syncOnce, STALE_MS, type SyncOnceParams, type SyncResult } from './syncOnce'
 import { openWsync, type Snapshot } from './wsync'
 import { SYNC_TABLES, syncableRow } from './tables'
-import { dedupe, winner, type SyncRow } from './merge'
+import { dedupe, newestPeer, type SyncRow } from './merge'
 import { rowHash, syncKeyFrom } from './hash'
 
 // ---------- 문구 ----------
@@ -25,14 +25,20 @@ import { rowHash, syncKeyFrom } from './hash'
 export const NO_ROOT_TEXT = '다른 PC와 같은 구글 연결 설정(google-client.json)을 써야 드라이브 자료가 보입니다'
 export const OLD_BACKUP_NOTICE = '이전 백업 파일은 이전 암호구로 열립니다'
 export const KEY_CHANGED_TEXT = '다른 PC에서 백업 암호구를 바꿨습니다. 새 암호구를 입력하세요'
-export const RECREATE_KEY_TEXT = '열쇠 파일이 없어졌습니다: 이 PC 열쇠로 다시 만들까요?'
+export const RECREATE_KEY_TEXT = '열쇠 파일이 없어졌습니다: 이 PC 열쇠로 다시 만들까요? 열쇠가 다른 PC들은 동기화를 다시 켜서 이 열쇠로 자료를 다시 암호화해야 합니다'
 export const REKEY_NEEDED_TEXT = '드라이브의 열쇠가 다른 PC에서 새로 만들어졌습니다. 동기화를 다시 켜세요'
-export const RESTORE_SYNC_CONFIRM = '모든 PC에 이 백업 내용으로 되돌립니다'
+/** {date}: 백업 파일의 날짜·시각(화면이 채운다, restoreSyncConfirm). */
+export const RESTORE_SYNC_CONFIRM = '모든 PC에 {date} 백업 내용으로 되돌립니다. 백업 뒤 다른 PC에서 더한 자료는 모든 PC에서 지워지고, 고친 자료는 백업 때 내용으로 돌아갑니다'
+export const restoreSyncConfirm = (date: string) => RESTORE_SYNC_CONFIRM.replace('{date}', date)
+/** 이 PC 암호구 바꾸기에서 드라이브 열쇠 파일은 바뀌었는데 이 PC 열쇠 저장이 실패했을 때 */
+export const KEY_FILE_ONLY_TEXT = '드라이브 열쇠 파일은 새 암호구로 바뀌었지만 이 PC에는 저장하지 못했습니다. 다른 PC들은 새 암호구를 묻습니다. 다시 시도하세요'
+export const RECOVERY_PENDING_TEXT = '새 복구 코드를 아직 보여 드리지 못했습니다. 설정에서 복구 코드를 다시 만드세요'
 export const WRONG_DRIVE_PASS = '드라이브 암호구가 맞지 않습니다'
 
 export type EnableErrorCode =
   | 'wrong-pass' | 'wrong-drive-pass' | 'no-backup-key' | 'no-root-visible' | 'bad-key-file' | 'key-mismatch'
   | 'target-exists' | 'rekey-failed' | 'changed-during' | 'store-failed' | 'store-uncertain' | 'drive'
+  | 'peer-unreadable' | 'no-drive-data'
 
 export const ENABLE_ERROR_TEXT: Record<EnableErrorCode, string> = {
   'wrong-pass': '이 PC의 백업 암호구가 맞지 않습니다',
@@ -47,6 +53,8 @@ export const ENABLE_ERROR_TEXT: Record<EnableErrorCode, string> = {
   'store-failed': '열쇠 파일을 저장하지 못했습니다. 이 PC 자료는 그대로입니다. 다시 시도하세요',
   'store-uncertain': '열쇠 파일을 저장했는지 알 수 없습니다. Watson을 다시 열어 확인하세요',
   drive: '구글 드라이브와 연결하지 못했습니다',
+  'peer-unreadable': '드라이브에 이 PC가 열 수 없는 기기 자료가 있어 드라이브 자료로 바꾸지 않았습니다. 그 기기를 업데이트하거나 기기 목록에서 빼세요',
+  'no-drive-data': '드라이브에 바꿀 자료가 없습니다',
 }
 
 // ---------- 형 ----------
@@ -60,15 +68,24 @@ export interface VaultAccess {
 
 export interface Counts { classes: number; students: number; records: number; notes: number }
 /** drive가 null이면 드라이브를 읽지 못했다(화면이 다시 부른다). */
-export interface MergeCounts { local: Counts; drive: Counts | null }
+/** 열지 못한 다른 기기(90일 안): reason은 key-mismatch·newer-format·bad-snapshot 등. */
+export interface SkippedPeer { deviceId: string; reason: SyncErrorCode }
+export interface MergeCounts { local: Counts; drive: Counts | null; skipped: SkippedPeer[] }
+/** 다시 암호화에서 vault.store 뒤에 실패해 다음에 다시 하거나 알릴 것 */
+export type RekeyWarning = 'sync-state' | 'old-db' | 'counts'
 
 export type EnableResult =
   | { kind: 'first-done'; sync?: SyncResult }
   | { kind: 'second-same-key'; counts: MergeCounts; passChanged: boolean; notice?: string }
-  | { kind: 'second-rekeyed'; counts: MergeCounts; recoveryCode: string; dbName: string; keyId: string; oldDeleted: boolean; notice: string }
+  /**
+   * vault.json은 새 DB를 가리킨다. 넘긴 db는 닫혔다. 화면은 recoveryCode를 보이고 markRecoveryShown 뒤 reopen(언제나 true).
+   * dropped: 옛 DB에서 풀리지 않아 옮기지 못한 행 수, 내용 없이 옮긴 첨부 수.
+   */
+  | { kind: 'second-rekeyed'; counts: MergeCounts | null; recoveryCode: string; dbName: string; keyId: string; oldDeleted: boolean; notice: string; reopen: true; warnings: RekeyWarning[]; dropped: { rows: number; files: number } }
   | { kind: 'need-drive-pass' }
   | { kind: 'recreate-key' }
-  | { kind: 'error'; code: EnableErrorCode; drive?: SyncErrorCode }
+  /** store-uncertain: recoveryCode·dbName·reopen:true도 준다(vault가 새 DB를 가리킬 수 있다). */
+  | { kind: 'error'; code: EnableErrorCode; drive?: SyncErrorCode; recoveryCode?: string; dbName?: string; reopen?: boolean }
 
 export interface EnableParams {
   db: AppDB
@@ -158,11 +175,12 @@ async function adoptKeyFilePass(db: AppDB, dek: Uint8Array, keyId: string, vault
 
 export interface DriveSnap { deviceId: string; modifiedTime: string; snap: Snapshot }
 
-/** 다른 기기(나·90일 넘은 기기 뺌)의 스냅숏을 받아 연다. 열지 못하는 것(다른 열쇠·손상·새 형식)은 건너뛴다. */
-export async function driveSnapshots(p: { db: AppDB; dek: Uint8Array; keyId: string; store: Pick<DriveStore, 'listDevices' | 'downloadDevice'>; rootId: string; now?: () => Date }): Promise<DriveSnap[]> {
+/** 다른 기기(나·90일 넘은 기기 뺌)의 스냅숏을 받아 연다. 열지 못하는 것(다른 열쇠·손상·새 형식)은 skipped로 알린다. */
+export async function driveSnapshots(p: { db: AppDB; dek: Uint8Array; keyId: string; store: Pick<DriveStore, 'listDevices' | 'downloadDevice'>; rootId: string; now?: () => Date }): Promise<{ snaps: DriveSnap[]; skipped: SkippedPeer[] }> {
   const me = (await getSyncState(p.db)).deviceId
   const now = nowOf(p).getTime()
   const out: DriveSnap[] = []
+  const skipped: SkippedPeer[] = []
   const seen = new Set<string>()
   const list = (await p.store.listDevices(p.rootId)).sort((a, b) => (a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0))
   for (const e of list) {
@@ -172,16 +190,21 @@ export async function driveSnapshots(p: { db: AppDB; dek: Uint8Array; keyId: str
     try {
       out.push({ deviceId: e.deviceId, modifiedTime: e.modifiedTime, snap: await openWsync(await p.store.downloadDevice(e.fileId), p.dek, e.deviceId, p.keyId) })
     } catch (x) {
-      if (x instanceof GoogleApiError && x.status !== 404) throw x
+      if (x instanceof GoogleApiError) {
+        if (x.status === 404) continue // 목록 뒤에 지워진 기기 파일
+        throw x
+      }
+      const code = syncErrorCode(x)
+      skipped.push({ deviceId: e.deviceId, reason: code === 'unknown' ? 'bad-snapshot' : code })
     }
   }
-  return out
+  return { snaps: out, skipped }
 }
 
 const COUNTED: Record<keyof Counts, string> = { classes: 'classes', students: 'students', records: 'counseling_logs', notes: 'notes' }
 const valid = (r: SyncRow) => !!r && typeof r.id === 'string' && r.id !== '' && typeof r.updated_at === 'string'
 
-/** 표마다 여러 스냅숏의 행을 id로 모아 이기는 쪽 하나씩(살아 있음 > 늦음 > …, merge.winner). */
+/** 표마다 여러 스냅숏의 행을 id로 모아 하나씩: 기기 판끼리라 newestPeer(늦음 > 살아 있음), 늦은 지움이 옛 사본에 지지 않게. */
 function driveRows(snaps: Snapshot[], t: string): SyncRow[] {
   const m = new Map<string, SyncRow>()
   for (const s of snaps) {
@@ -190,27 +213,27 @@ function driveRows(snaps: Snapshot[], t: string): SyncRow[] {
       const { data: _d, chunks: _c, _enc: _e, _broken: _b, ...v } = r as SyncRow & Record<string, unknown>
       void _d; void _c; void _e; void _b
       const cur = m.get(r.id)
-      m.set(r.id, cur ? winner(cur, v as SyncRow) : (v as SyncRow))
+      m.set(r.id, cur ? newestPeer(cur, v as SyncRow) : (v as SyncRow))
     }
   }
   return [...m.values()]
 }
 
 /** 처음 합치기 화면의 양쪽 개수(학급·학생·누가기록·노트, 지움 표시 뺌). */
-export async function firstMergeChoice(db: AppDB, snapshots: Snapshot[] | null): Promise<MergeCounts> {
+export async function firstMergeChoice(db: AppDB, snapshots: Snapshot[] | null, skipped: SkippedPeer[] = []): Promise<MergeCounts> {
   const local = {} as Counts
   const drive = {} as Counts
   for (const [k, t] of Object.entries(COUNTED) as [keyof Counts, string][]) {
     local[k] = ((await db.table(t).toArray()) as SyncRow[]).filter((r) => !r.deleted).length
     if (snapshots) drive[k] = driveRows(snapshots, t).filter((r) => !r.deleted).length
   }
-  return { local, drive: snapshots ? drive : null }
+  return { local, drive: snapshots ? drive : null, skipped }
 }
 
 async function countsFor(p: { db: AppDB; dek: Uint8Array; keyId: string; store: DriveStore; now?: () => Date }, rootId: string): Promise<MergeCounts> {
-  let snaps: Snapshot[] | null = null
-  try { snaps = (await driveSnapshots({ ...p, rootId })).map((s) => s.snap) } catch { snaps = null }
-  return firstMergeChoice(p.db, snaps)
+  let got: { snaps: DriveSnap[]; skipped: SkippedPeer[] } | null = null
+  try { got = await driveSnapshots({ ...p, rootId }) } catch { got = null }
+  return firstMergeChoice(p.db, got ? got.snaps.map((s) => s.snap) : null, got?.skipped ?? [])
 }
 
 // ---------- 켜기 ----------
@@ -360,12 +383,16 @@ async function rekeyToDrive(p: EnableParams, rootId: string, kf: KeyFile, opened
   let payload: VaultPayload
   let recoveryCode: string
   let changed = false
+  let dropped = { rows: 0, files: 0 }
   try {
     newDb = await createNewVaultDb(opened.dek, kf.keyId)
     await newDb.meta.put({ id: REKEY_MARKER, from: oldName, stage: 'copy', at: new Date().toISOString() })
-    await migrate({ oldDb: db, newDb, passKey: opened.k, fromVault: true, onProgress: p.onProgress })
+    const m = await migrate({ oldDb: db, newDb, passKey: opened.k, fromVault: true, onProgress: p.onProgress })
+    dropped = { rows: m.droppedRows, files: m.filesWithoutContent }
     const v = await verifyMigration(db, newDb, p.samples)
     if (!v.ok) throw new Error('verify')
+    // 새 복구 코드를 화면이 보였다고 알릴 때까지 남는 표시(완료 행 전에 써서 vault가 이 DB를 가리키면 언제나 있다)
+    await newDb.device_local.put({ id: RECOVERY_PENDING, value: new Date().toISOString() })
     await markComplete(newDb, opened.dek, kf.keyId)
     if ((await fingerprint(db)) !== before) { changed = true; throw new Error('changed') }
     recoveryCode = newRecoveryCode()
@@ -391,24 +418,41 @@ async function rekeyToDrive(p: EnableParams, rootId: string, kf: KeyFile, opened
         try { await Dexie.delete(target) } catch { /* 다음 켜기가 지운다 */ }
         return err('store-failed')
       }
-      return err('store-uncertain') // 두 DB 다 남긴다: 화면은 곧바로 VaultGate를 다시 열어야 한다
+      // 두 DB 다 남긴다: vault가 새 DB를 가리킬 수 있으니 복구 코드도 주고, 화면은 곧바로 VaultGate를 다시 연다
+      return { kind: 'error', code: 'store-uncertain', recoveryCode, dbName: target, reopen: true }
     }
   }
 
-  // 여기부터 vault.json은 새 DB를 가리킨다.
-  await markEver(newDb)
-  await setSyncState(newDb, { enabled: true, rootId, deviceName: p.deviceName, keyUpdatedAt: kf.updatedAt, firstMergeDone: false, seen: {}, lastError: null })
-  await newDb.meta.put({ id: REKEY_MARKER, from: oldName, stage: 'delete-old', at: new Date().toISOString() })
-  db.close()
+  // 여기부터 vault.json은 새 DB를 가리킨다: 무엇이 실패해도 던지지 않고 복구 코드와 reopen을 돌려준다(남은 일은 다음 시작·다음 켜기가 한다).
+  const nd = newDb
+  const warnings: RekeyWarning[] = []
+  const step = async (w: RekeyWarning, fn: () => Promise<void>) => { try { await fn() } catch { warnings.push(w) } }
+  await step('sync-state', async () => {
+    await markEver(nd)
+    await setSyncState(nd, { enabled: true, rootId, deviceName: p.deviceName, keyUpdatedAt: kf.updatedAt, firstMergeDone: false, seen: {}, lastError: null })
+  })
+  try { db.close() } catch { /* ignore */ }
   let oldDeleted = false
-  try {
+  await step('old-db', async () => {
+    await nd.meta.put({ id: REKEY_MARKER, from: oldName, stage: 'delete-old', at: new Date().toISOString() })
     await Dexie.delete(oldName)
     oldDeleted = true
-    await newDb.meta.delete(REKEY_MARKER)
-  } catch { /* finishRekey(앱을 열 때)가 마저 한다 */ }
-  const counts = await countsFor({ ...p, db: newDb, dek: opened.dek, keyId: kf.keyId }, rootId)
-  newDb.close()
-  return { kind: 'second-rekeyed', counts, recoveryCode, dbName: target, keyId: kf.keyId, oldDeleted, notice: OLD_BACKUP_NOTICE }
+    await nd.meta.delete(REKEY_MARKER)
+  }) // 남으면 finishRekey(앱을 열 때)가 마저 한다
+  let counts: MergeCounts | null = null
+  await step('counts', async () => { counts = await countsFor({ ...p, db: nd, dek: opened.dek, keyId: kf.keyId }, rootId) })
+  try { nd.close() } catch { /* ignore */ }
+  return { kind: 'second-rekeyed', counts, recoveryCode, dbName: target, keyId: kf.keyId, oldDeleted, notice: OLD_BACKUP_NOTICE, reopen: true, warnings, dropped }
+}
+
+const RECOVERY_PENDING = 'recoveryCodePending'
+/** 다시 암호화로 만든 새 복구 코드를 아직 화면이 보이지 못했는가(S8: 참이면 RECOVERY_PENDING_TEXT로 다시 만들기를 권한다). */
+export async function recoveryCodePending(db: AppDB): Promise<boolean> {
+  return !!(await db.device_local.get(RECOVERY_PENDING))
+}
+/** 화면이 새 복구 코드를 보였다(인쇄·저장·확인 누름). */
+export async function markRecoveryShown(db: AppDB): Promise<void> {
+  await db.device_local.delete(RECOVERY_PENDING)
 }
 
 /** 열쇠 파일이 없어졌을 때(기기 파일은 있음) 화면이 확인받은 뒤: 이 PC 열쇠로 열쇠 파일을 다시 만들고 두 번째 PC처럼 처음 합치기로. */
@@ -446,12 +490,17 @@ export interface FirstMergeParams {
   safetyBackup?: () => Promise<void>
 }
 
+export type ReplaceResult =
+  | { kind: 'done'; sync: SyncResult }
+  /** 아무것도 바꾸지 않았다. peer-unreadable: 90일 안의 기기 중 열지 못한 것이 있다(일부 자료로 바꾸지 않는다). */
+  | { kind: 'error'; code: 'peer-unreadable' | 'no-drive-data'; skipped: SkippedPeer[] }
+
 /** 처음 합치기: 'merge'는 보통 syncOnce(행 단위로 합친다), 'replace'는 replaceWithDrive. 성공하면 firstMergeDone. */
-export async function firstMerge(p: FirstMergeParams & { choice: 'replace' | 'merge' }): Promise<SyncResult> {
+export async function firstMerge(p: FirstMergeParams & { choice: 'replace' | 'merge' }): Promise<ReplaceResult> {
   if (p.choice === 'replace') return replaceWithDrive(p)
-  const res = await syncOnce(syncParams(p, p.db))
-  if (res.ok) await setSyncState(p.db, { firstMergeDone: true })
-  return res
+  const sync = await syncOnce(syncParams(p, p.db))
+  if (sync.ok) await setSyncState(p.db, { firstMergeDone: true })
+  return { kind: 'done', sync }
 }
 
 const viewOf = (t: string, r: Record<string, unknown>): SyncRow => {
@@ -468,15 +517,16 @@ const viewOf = (t: string, r: Record<string, unknown>): SyncRow => {
  * 동기화 표(이 PC 전용 행 빼고)를 비우고 드라이브 것(기기들의 이긴 값 + 겹침 정리)으로 채움, base를 그 값으로 →
  * 내 스냅숏을 올린다(syncOnce). 드라이브에 열 수 있는 기기 자료가 없으면 아무것도 바꾸지 않는다.
  */
-export async function replaceWithDrive(p: FirstMergeParams): Promise<SyncResult> {
+export async function replaceWithDrive(p: FirstMergeParams): Promise<ReplaceResult> {
   const { db, dek, keyId, store } = p
   if (!db.isVault) throw new Error('SYNC_NEEDS_VAULT')
   const st = await getSyncState(db)
   if (!st.enabled || !st.rootId) throw new Error('SYNC_NOT_ENABLED')
   const rr = await store.resolveRoot(st.rootId)
   const root = rr.rootId
-  const snaps = await driveSnapshots({ db, dek, keyId, store, rootId: root, now: p.now })
-  if (!snaps.length) throw new Error('드라이브에 바꿀 자료가 없습니다.')
+  const { snaps, skipped } = await driveSnapshots({ db, dek, keyId, store, rootId: root, now: p.now })
+  if (skipped.length) return { kind: 'error', code: 'peer-unreadable', skipped }
+  if (!snaps.length) return { kind: 'error', code: 'no-drive-data', skipped }
   const at = nowOf(p)
   await writeSafetyBackup(db, p.safety, at) // 자료가 있는데 백업할 곳이 없으면 여기서 멈춘다(아무것도 안 바뀜)
 
@@ -530,7 +580,7 @@ export async function replaceWithDrive(p: FirstMergeParams): Promise<SyncResult>
     const cur = (await db.meta.get('sync')) ?? { id: 'sync' }
     await db.meta.put({ ...cur, id: 'sync', rootId: root, firstMergeDone: true, seen, pendingUpload: true, lastOk: at.toISOString(), lastError: null })
   })
-  return syncOnce(syncParams(p, db))
+  return { kind: 'done', sync: await syncOnce(syncParams(p, db)) }
 }
 
 // ---------- 열쇠 바뀜(§7.7) ----------

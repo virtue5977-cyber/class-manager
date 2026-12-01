@@ -8,7 +8,7 @@ import { vaultTestDb } from '../lib/vault/benchHook'
 import { VaultRewrapContext, VaultSessionContext, type VaultSession } from '../lib/vault/rewrapContext'
 import { getGoogle } from '../lib/google/google'
 import { createDriveStore } from '../lib/sync/driveStore'
-import { rewrapKeyFile } from '../lib/sync/enable'
+import { KEY_FILE_ONLY_TEXT, rewrapKeyFile } from '../lib/sync/enable'
 import { normalizeRecoveryCode, passKeyRaw, recoveryKeyRaw, unwrapDek, verifyMetaCheck, wrapDek, type VaultPayload } from '../lib/vault/keys'
 import { fromBase64, toBase64 } from '../lib/backup/crypto'
 import { restoreIntoNewVault } from '../lib/backup/restoreVault'
@@ -203,13 +203,20 @@ export default function VaultGate({ children, renderSetup }: { children: (db: Ap
     const dek = dekRef.current
     const cur = vaultRef.current
     if (!api || !dek || !cur) throw new Error('열쇠가 열려 있지 않습니다.')
+    let keyFileAt: string | null = null
     if (openDb) {
       const g = getGoogle()
       const store = g ? createDriveStore(g) : { writeKeyFile: async () => { throw new Error(NO_GOOGLE_FOR_KEY) } }
-      await rewrapKeyFile({ db: openDb, store, dek, keyId: cur.keyId, k })
+      keyFileAt = await rewrapKeyFile({ db: openDb, store, dek, keyId: cur.keyId, k })
     }
     const next: PublicVault = { ...cur, pass: { ...wrapDek(dek, k.raw, cur.keyId, 'pass', k.salt, k.iter), updatedAt: new Date().toISOString() } }
-    await api.store(payloadOf(next, dek))
+    try {
+      await api.store(payloadOf(next, dek))
+    } catch (e) {
+      // 드라이브 열쇠 파일은 이미 바뀌었다: 다른 PC는 새 암호구를 묻고, 이 PC도 다음 checkKeyChange에서 묻는다
+      if (keyFileAt) throw new Error(KEY_FILE_ONLY_TEXT)
+      throw e
+    }
     vaultRef.current = next
   }, [api, openDb])
 
