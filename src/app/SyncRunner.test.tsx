@@ -51,3 +51,21 @@ test('나중에 켜지면 시작한다', async () => {
   await setSyncState(db, { enabled: true, firstMergeDone: true })
   await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1), { timeout: 3000 })
 })
+
+test('I1: 첫 동기화에 백업 폴더가 준비돼 있으면 합치기 전에 백업 1개, 폴더 없으면 오류 없이 건너뜀', async () => {
+  const { createMemoryFolder } = await import('../lib/fs/memory')
+  const { setupPassphrase } = await import('../lib/backup/service')
+  const mk = async (folder?: ReturnType<typeof createMemoryFolder>) => {
+    const db = createDb('t-' + crypto.randomUUID())
+    await setupPassphrase(db, '우리반암호구2026', { iterations: 1000 })
+    await setSyncState(db, { enabled: true, firstMergeDone: true })
+    start.mockClear()
+    render(<AppProviders db={db} fs={createMemoryFsAdapter(folder)}><VaultSessionContext.Provider value={session}><SyncRunner /></VaultSessionContext.Provider></AppProviders>)
+    await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1))
+    return (start.mock.calls[0] as unknown as [{ safetyBackup: () => Promise<void> }])[0].safetyBackup
+  }
+  const folder = createMemoryFolder()
+  await (await mk(folder))()
+  expect(await folder.listFiles()).toHaveLength(1)
+  await expect((await mk())()).resolves.toBeUndefined()
+})

@@ -6,6 +6,7 @@ import { registerFlush } from '../ui/flush'
 import { APP_VERSION } from '../update/update'
 import { runExclusive } from './queue'
 import { getSyncState, isDirty } from './state'
+import { SYNC_TABLES } from './tables'
 import { syncOnce, type SyncOnceParams, type SyncResult } from './syncOnce'
 import type { DriveStore } from './driveStore'
 
@@ -14,6 +15,9 @@ export interface SyncRunEvent { state: SyncRunState; result?: SyncResult; error?
 
 export const QUIET_MS = 60_000
 export const INTERVAL_MS = 10 * 60_000
+/** 한 번의 동기화가 이보다 오래 걸리면 멈춘 것으로 보고 줄을 놓는다(백업·일시정지가 영영 막히지 않게). */
+export const RUN_TIMEOUT_MS = 5 * 60_000
+const WATCHED = new Set<string>([...SYNC_TABLES, 'note_blobs'])
 
 // ---- 상태 이벤트 ----
 const listeners = new Set<(e: SyncRunEvent) => void>()
@@ -66,6 +70,7 @@ export interface SyncRunnerParams {
   syncFn?: (p: SyncOnceParams) => Promise<SyncResult>
   quietMs?: number
   intervalMs?: number
+  timeoutMs?: number
 }
 
 const isOffline = () => globalThis.navigator?.onLine === false
@@ -91,17 +96,21 @@ export function startSyncRunner(p: SyncRunnerParams): () => void {
       running = true
       emit({ state: 'running' })
       try {
-        const result = await fn({
+        let hung: ReturnType<typeof setTimeout> | undefined
+        const timeout = new Promise<never>((_, rej) => { hung = setTimeout(() => rej(new Error('sync-timeout')), p.timeoutMs ?? RUN_TIMEOUT_MS) })
+        const result = await Promise.race([fn({
           db: p.db, dek: p.dek, keyId: p.keyId, store: p.store, now: p.now,
           deviceName: p.deviceName ?? st.deviceName ?? 'PC', appVersion: p.appVersion ?? APP_VERSION,
           ...(p.safetyBackup ? { safetyBackup: p.safetyBackup } : {}),
-        })
+        }), timeout]).finally(() => clearTimeout(hung))
         emit(result.ok ? { state: 'idle', result } : { state: 'error', result })
       } catch (error) {
         emit({ state: 'error', error })
       } finally {
         running = false
       }
+      // 도는 중에 사용자가 쓴 것이 있으면(dirty) 60초 뒤 한 번 더. 합친 행은 base와 맞아 dirty가 아니므로 끝없이 돌지 않는다.
+      if (!stopped && (await isDirty(p.db).catch(() => false))) arm()
     }).finally(() => { if (queued === q) queued = null })
     queued = q
     return q
@@ -109,12 +118,16 @@ export function startSyncRunner(p: SyncRunnerParams): () => void {
   const fire = () => void trigger()
   triggers.add(fire)
 
-  // 쓰기 뒤 60초 조용하면(다른 탭의 쓰기도). 동기화가 도는 중의 쓰기(자기 자신)는 무시한다.
-  const onMutated = (parts?: Record<string, unknown>) => {
-    if (running || stopped) return
-    if (parts && Object.keys(parts).length && !Object.keys(parts).some((k) => k.startsWith(`idb://${p.db.name}/`))) return
+  // 쓰기 뒤 60초 조용하면(다른 탭의 쓰기도).
+  const arm = () => {
     clearTimeout(quiet)
     quiet = setTimeout(fire, p.quietMs ?? QUIET_MS)
+  }
+  // 동기화 표(와 note_blobs)에 대한 쓰기만 센다(meta·sync_rows 등은 동기화 자신의 기록이다). 도는 중의 쓰기는 끝난 뒤 isDirty로 본다.
+  const onMutated = (parts?: Record<string, unknown>) => {
+    if (running || stopped || !parts) return
+    const prefix = `idb://${p.db.name}/`
+    if (Object.keys(parts).some((k) => k.startsWith(prefix) && WATCHED.has(k.split('/')[3]))) arm()
   }
   Dexie.on('storagemutated', onMutated as never)
 

@@ -229,4 +229,58 @@ describe('sync runner', () => {
     expect(run).toHaveBeenCalledTimes(1)
     release()
   })
+
+  test('I2: meta·sync_rows 쓰기는 60초 타이머를 걸지 않는다', async () => {
+    const { db, run } = await setup()
+    run.mockClear()
+    await db.meta.put({ id: 'zz', v: 1 } as never)
+    await db.sync_rows.put({ id: 'a\u0000b', hash: 'h' } as never)
+    await vi.advanceTimersByTimeAsync(61_000)
+    await tick()
+    expect(run).toHaveBeenCalledTimes(0)
+  })
+
+  test('I2: 도는 중에 학급을 쓰면 끝난 뒤 60초에 1번 더, 끝없이 돌지 않는다', async () => {
+    let release!: () => void
+    const { db, run } = await setup({ run: async () => OK })
+    run.mockClear()
+    run.mockImplementationOnce(() => new Promise((r) => { release = () => r(OK) }))
+    // 두 번째 실행은 올린 것으로 친다(진짜 syncOnce가 lastUploadedMax를 올리듯)
+    run.mockImplementationOnce(async () => { await setSyncState(db, { lastUploadedMax: '9999' }); return OK })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await tick()
+    expect(run).toHaveBeenCalledTimes(1)
+    await write(db) // 도는 중의 쓰기
+    await vi.advanceTimersByTimeAsync(70_000)
+    await tick()
+    expect(run).toHaveBeenCalledTimes(1) // 아직 끝나지 않음
+    release()
+    await tick()
+    await vi.advanceTimersByTimeAsync(59_000)
+    await tick()
+    expect(run).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1_500)
+    await tick()
+    expect(run).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    await tick()
+    expect(run).toHaveBeenCalledTimes(2)
+  })
+
+  test('minor: 멈춘 동기화는 5분 뒤 error로 알리고 줄을 놓는다', async () => {
+    const seen: SyncRunState[] = []
+    const un = onSyncState((s) => seen.push(s.state))
+    const { run } = await setup({ run: () => new Promise(() => {}) })
+    let backedUp = false
+    void runExclusive(async () => { backedUp = true })
+    await vi.advanceTimersByTimeAsync(4 * 60_000)
+    await tick()
+    expect(backedUp).toBe(false)
+    await vi.advanceTimersByTimeAsync(61_000)
+    await tick()
+    expect(seen).toEqual(['running', 'error'])
+    expect(backedUp).toBe(true)
+    expect(run).toHaveBeenCalledTimes(1)
+    un()
+  })
 })

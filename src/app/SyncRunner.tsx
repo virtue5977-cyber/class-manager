@@ -1,6 +1,7 @@
 import { useContext, useEffect, useState } from 'react'
 import Dexie from 'dexie'
-import { useDb } from './context'
+import { useDb, useFs } from './context'
+import { getCachedKey, runBackupReport } from '../lib/backup/service'
 import { VaultSessionContext } from '../lib/vault/rewrapContext'
 import { getGoogle } from '../lib/google/google'
 import { createDriveStore } from '../lib/sync/driveStore'
@@ -13,6 +14,7 @@ import { startSyncRunner } from '../lib/sync/runner'
  */
 export default function SyncRunner() {
   const db = useDb()
+  const fs = useFs()
   const session = useContext(VaultSessionContext)
   const [ready, setReady] = useState(false)
 
@@ -35,8 +37,14 @@ export default function SyncRunner() {
     if (!ready || !dek || !keyId) return
     const g = getGoogle()
     if (!g) return
-    return startSyncRunner({ db, dek, keyId, store: createDriveStore(g), now: () => new Date() })
-  }, [ready, db, dek, keyId])
+    // 합치기 전 안전 백업(하루 한 번은 syncOnce가 정한다). runAutoBackup은 같은 줄이라 교착하므로 부르지 않는다.
+    const safetyBackup = async () => {
+      if (!(await getCachedKey(db))) return
+      const s = await fs.restoreFolder()
+      if (s.status === 'ready') await runBackupReport(db, s.folder, { now: new Date() })
+    }
+    return startSyncRunner({ db, dek, keyId, store: createDriveStore(g), now: () => new Date(), safetyBackup })
+  }, [ready, db, fs, dek, keyId])
 
   return null
 }
