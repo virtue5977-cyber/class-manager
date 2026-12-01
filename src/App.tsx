@@ -25,6 +25,7 @@ import PinGate from './components/PinGate'
 import UpdateBanner from './components/UpdateBanner'
 import GoogleAutoSync from './components/GoogleAutoSync'
 import SyncRunner from './app/SyncRunner'
+import SyncBlockHost from './components/SyncBlockHost'
 import SettingsPage from './pages/settings/SettingsPage'
 import ClassPage, { CLASS_SUBS, type ClassSub } from './pages/class/ClassPage'
 import AttendancePage from './pages/attendance/AttendancePage'
@@ -108,6 +109,7 @@ function AppMain(props: AppProps & { db: AppDB }) {
           <FlushOnLeave />
           <StartupTasks />
           <SyncRunner />
+          <SyncBlockHost />
           <Sidebar />
           <main className="content" id="main" tabIndex={-1}>
             <HideNamesBar />

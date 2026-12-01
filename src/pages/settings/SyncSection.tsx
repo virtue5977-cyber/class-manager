@@ -4,32 +4,26 @@ import { useSearchParams } from 'react-router-dom'
 import { useDb, useFs } from '../../app/context'
 import { VaultSessionContext } from '../../lib/vault/rewrapContext'
 import { APP_VERSION } from '../../lib/update/update'
-import type { Progress } from '../../lib/vault/migrate'
 import { pauseSync, requestSync, resumeSync } from '../../lib/sync/runner'
 import {
   disconnect, driveSnapshots, enableSync, firstMerge, firstMergeChoice, markRecoveryShown, recreateKeyFile, removeDevice, replaceWithDrive,
   ENABLE_ERROR_TEXT, KEY_CHANGED_TEXT, NO_ROOT_TEXT, RECOVERY_PENDING_TEXT, RECREATE_KEY_TEXT, REKEY_NEEDED_TEXT, WRONG_DRIVE_PASS,
-  type EnableParams, type EnableResult, type MergeCounts, type ReplaceResult, type RekeyWarning, type SkippedPeer,
+  type EnableParams, type EnableResult, type MergeCounts, type ReplaceResult, type SkippedPeer,
 } from '../../lib/sync/enable'
 import { syncErrorText } from '../../lib/sync/state'
 import { syncWarningText } from '../../lib/sync/syncOnce'
 import {
-  formatLocal, holdRecoveryCode, makeNewRecoveryCode, noteRecoveryCodeSeen, recoveryPendingNow, safetyTargetFor, syncStore, thisDeviceName, total,
+  formatLocal, holdRecoveryCode, makeNewRecoveryCode, recoveryPendingNow, safetyTargetFor, syncStore, thisDeviceName, total,
 } from '../../lib/sync/syncUi'
+import { holdRekey, setSyncBlock, setSyncBlockProgress } from '../../lib/sync/syncBlock'
 import { useSyncRun, useSyncView } from '../../components/SyncStatus'
 import { KeyPassForm, useKeyChange } from '../../components/SyncBanners'
 import { RecoveryCodeDialog } from '../../components/RecoveryCodeDialog'
 
-type Rekeyed = Extract<EnableResult, { kind: 'second-rekeyed' }>
-type Step = { k: 'idle' } | { k: 'pass' } | { k: 'drive-pass' } | { k: 'no-root' } | { k: 'recreate' } | { k: 'code'; r: Rekeyed } | { k: 'reopening' }
+type Step = { k: 'idle' } | { k: 'pass' } | { k: 'drive-pass' } | { k: 'no-root' } | { k: 'recreate' } | { k: 'reopening' }
 type Ask = 'replace' | 'disconnect' | 'recovery' | { remove: string; name: string } | null
 
 const errText = (e: unknown) => (e instanceof Error && e.message ? e.message : String(e))
-const WARN_TEXT: Record<RekeyWarning, string> = {
-  'sync-state': '동기화 설정을 저장하지 못했습니다. 다시 연 뒤 동기화를 다시 켜세요',
-  'old-db': '예전 자료 정리는 다음에 Watson을 열 때 마칩니다',
-  counts: '드라이브 자료 수를 세지 못했습니다. 다시 연 뒤 다시 셉니다',
-}
 const ROWS: [keyof MergeCounts['local'], string][] = [['classes', '학급'], ['students', '학생'], ['records', '누가기록'], ['notes', '노트']]
 const shortId = (id: string) => id.slice(0, 8)
 
@@ -58,7 +52,6 @@ export default function SyncSection() {
   const [drivePass, setDrivePass] = useState('')
   const [step, setStep] = useState<Step>({ k: 'idle' })
   const [busy, setBusy] = useState<string | null>(null)
-  const [progress, setProgress] = useState<Progress>()
   const [msg, setMsg] = useState<string>()
   const [error, setError] = useState<string>()
   const [skipped, setSkipped] = useState<SkippedPeer[]>([])
@@ -100,9 +93,13 @@ export default function SyncSection() {
   if (!session) return null
   const store = syncStore()
 
-  /** 끝날 때까지 화면 전체를 막고(창) 동기화를 멈춘다. */
+  /**
+   * 끝날 때까지 앱 전체를 막고(SyncBlockHost: 틀 inert·창·단축키 무시) 동기화를 멈춘다.
+   * 이 화면이 사라져도 막기는 finally까지 남는다(상태는 모듈에 있다).
+   */
   async function blocking<T>(label: string, reason: string, fn: () => Promise<T>): Promise<T | undefined> {
     setBusy(label)
+    setSyncBlock(label)
     setError(undefined)
     setMsg(undefined)
     setSkipped([])
@@ -114,15 +111,15 @@ export default function SyncSection() {
       return undefined
     } finally {
       resumeSync(reason)
+      setSyncBlock(null)
       setBusy(null)
-      setProgress(undefined)
     }
   }
 
   async function enableParams(extra: Partial<EnableParams>): Promise<EnableParams> {
     return {
       db, dek: session!.dek, keyId: session!.keyId, vault: session!, store: store!, deviceName: await thisDeviceName(db),
-      passphrase: passRef.current, appVersion: APP_VERSION, onProgress: setProgress, ...extra,
+      passphrase: passRef.current, appVersion: APP_VERSION, onProgress: setSyncBlockProgress, ...extra,
     }
   }
 
@@ -143,8 +140,10 @@ export default function SyncSection() {
         if (r.notice) setMsg(r.notice)
         return
       case 'second-rekeyed':
+        // 지금 DB는 닫혔다. 코드와 다시 열기는 늘 떠 있는 SyncBlockHost가 맡는다(이 화면이 사라져도 남게).
         passRef.current = ''
-        setStep({ k: 'code', r })
+        setStep({ k: 'reopening' })
+        holdRekey({ recoveryCode: r.recoveryCode, dbName: r.dbName, notice: r.notice, warnings: r.warnings, dropped: r.dropped })
         return
       case 'need-drive-pass':
         setStep({ k: 'drive-pass' })
@@ -470,39 +469,6 @@ export default function SyncSection() {
       {error && <p className="error" role="alert">{error}</p>}
       <SkippedList skipped={skipped} />
 
-      {busy && (
-        <div className="modal-back">
-          <div className="modal card stack" role="dialog" aria-modal="true" aria-label="동기화 작업 중" aria-busy="true">
-            <p>{busy}</p>
-            <p className="muted">끝날 때까지 창을 닫거나 다른 일을 하지 마세요.</p>
-            {progress && progress.overall.total > 0 && (
-              <>
-                <progress max={progress.overall.total} value={progress.overall.done} />
-                <span className="muted">{`자료를 드라이브 열쇠로 다시 암호화하는 중 ${progress.overall.done}/${progress.overall.total}`}</span>
-              </>
-            )}
-          </div>
-        </div>
-      )}
-
-      {step.k === 'code' && (
-        <RecoveryCodeDialog
-          code={step.r.recoveryCode}
-          intro="이 PC 자료를 드라이브 열쇠로 다시 암호화했습니다. 예전 복구 코드는 이제 쓸 수 없습니다. 아래 새 복구 코드는 지금 한 번만 보입니다. 인쇄하거나 파일로 저장해 두세요."
-          confirm="적어 두었습니다. 다시 열기"
-          onConfirm={() => {
-            noteRecoveryCodeSeen(step.r.dbName)
-            setStep({ k: 'reopening' })
-            session.reopen()
-          }}
-        >
-          <p className="notice">{step.r.notice}</p>
-          {step.r.warnings.map((w) => <p key={w} className="muted">{WARN_TEXT[w]}</p>)}
-          {(step.r.dropped.rows > 0 || step.r.dropped.files > 0) && (
-            <p className="muted">{`풀 수 없던 기록 ${step.r.dropped.rows}개는 옮기지 못했고, 첨부 ${step.r.dropped.files}개는 내용 없이 옮겼습니다(다음 동기화 때 받습니다).`}</p>
-          )}
-        </RecoveryCodeDialog>
-      )}
       {newCode && (
         <RecoveryCodeDialog
           code={newCode}

@@ -1,0 +1,77 @@
+import { useContext, useEffect, useRef, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
+import { VaultSessionContext } from '../lib/vault/rewrapContext'
+import { clearRekey, getSyncBlock, heldRekey, isSyncBlocked, subscribeSyncBlock, syncBlockVersion } from '../lib/sync/syncBlock'
+import { noteRecoveryCodeSeen } from '../lib/sync/syncUi'
+import { RecoveryCodeDialog } from './RecoveryCodeDialog'
+
+const WARN_TEXT: Record<string, string> = {
+  'sync-state': '동기화 설정을 저장하지 못했습니다. 다시 연 뒤 동기화를 다시 켜세요',
+  'old-db': '예전 자료 정리는 다음에 Watson을 열 때 마칩니다',
+  counts: '드라이브 자료 수를 세지 못했습니다. 다시 연 뒤 다시 셉니다',
+}
+
+/**
+ * 늘 떠 있는 동기화 막기 자리(App 틀). 켜기·다시 암호화 등이 도는 동안 앱 틀(.layout)을 inert로 막고 작업 창을 그린다.
+ * 다시 암호화가 끝나면 설정 화면이 없어도 새 복구 코드를 보이고, 확인하면 새 DB에서 표시를 지우도록 적은 뒤 다시 연다.
+ */
+export default function SyncBlockHost() {
+  const session = useContext(VaultSessionContext)
+  useSyncExternalStore(subscribeSyncBlock, syncBlockVersion)
+  const block = getSyncBlock()
+  const rekey = heldRekey()
+  const blocked = isSyncBlocked()
+  const box = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!blocked) return
+    const els = [...document.querySelectorAll<HTMLElement>('.layout')]
+    const was = els.map((e) => e.hasAttribute('inert'))
+    for (const e of els) e.setAttribute('inert', '')
+    // 막힌 틀 안에 있던 포커스는 창으로 옮긴다
+    const active = document.activeElement as HTMLElement | null
+    if (active && els.some((e) => e.contains(active))) active.blur()
+    return () => els.forEach((e, i) => { if (!was[i]) e.removeAttribute('inert') })
+  }, [blocked])
+  useEffect(() => { if (block) box.current?.focus() }, [block])
+
+  if (!blocked) return null
+  return createPortal(
+    <>
+      {block && (
+        <div className="modal-back">
+          <div className="modal card stack" role="dialog" aria-modal="true" aria-label="동기화 작업 중" aria-busy="true" tabIndex={-1} ref={box}>
+            <p>{block.label}</p>
+            <p className="muted">끝날 때까지 창을 닫거나 다른 일을 하지 마세요.</p>
+            {block.progress && block.progress.overall.total > 0 && (
+              <>
+                <progress max={block.progress.overall.total} value={block.progress.overall.done} />
+                <span className="muted">{`자료를 드라이브 열쇠로 다시 암호화하는 중 ${block.progress.overall.done}/${block.progress.overall.total}`}</span>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+      {!block && rekey && (
+        <RecoveryCodeDialog
+          code={rekey.recoveryCode}
+          intro="이 PC 자료를 드라이브 열쇠로 다시 암호화했습니다. 예전 복구 코드는 이제 쓸 수 없습니다. 아래 새 복구 코드는 지금 한 번만 보입니다. 인쇄하거나 파일로 저장해 두세요."
+          confirm="적어 두었습니다. 다시 열기"
+          onConfirm={() => {
+            // 지금 DB는 닫혔다: 새 DB를 연 뒤(recoveryPendingNow) markRecoveryShown 한다
+            noteRecoveryCodeSeen(rekey.dbName)
+            clearRekey()
+            session?.reopen()
+          }}
+        >
+          <p className="notice">{rekey.notice}</p>
+          {rekey.warnings.map((w) => <p key={w} className="muted">{WARN_TEXT[w]}</p>)}
+          {(rekey.dropped.rows > 0 || rekey.dropped.files > 0) && (
+            <p className="muted">{`풀 수 없던 기록 ${rekey.dropped.rows}개는 옮기지 못했고, 첨부 ${rekey.dropped.files}개는 내용 없이 옮겼습니다(다음 동기화 때 받습니다).`}</p>
+          )}
+        </RecoveryCodeDialog>
+      )}
+    </>,
+    document.body,
+  )
+}

@@ -58,6 +58,8 @@ vi.mock('../../lib/sync/runner', async (orig) => {
   }
 })
 import SyncSection from './SyncSection'
+import SyncBlockHost from '../../components/SyncBlockHost'
+import { clearRekey, getSyncBlock, heldRekey, setSyncBlock } from '../../lib/sync/syncBlock'
 
 const ITER = 100_000
 const PASS_A = '가상교사암호구A-2026'
@@ -80,6 +82,8 @@ beforeEach(() => {
   hooks.log = []
 })
 afterEach(() => {
+  clearRekey()
+  setSyncBlock(null)
   delete (globalThis as { desktop?: unknown }).desktop
   for (const k of ['enable', 'recreate', 'firstMerge', 'replace', 'removeDevice', 'disconnect', 'checkKey'] as const) hooks[k] = null
 })
@@ -117,6 +121,7 @@ function mount(p: PC, opts: { banners?: boolean } = {}) {
     <MemoryRouter initialEntries={['/settings?tab=google']}>
       <AppProviders db={p.db} fs={createMemoryFsAdapter()}>
         <VaultSessionContext.Provider value={p.session}>
+          <SyncBlockHost />
           {opts.banners && <SyncBanners />}
           <SyncSection />
         </VaultSessionContext.Provider>
@@ -466,4 +471,77 @@ describe('켜져 있을 때', () => {
     const table = await screen.findByRole('table', { name: '양쪽 자료 수' })
     await waitFor(() => expect(within(table).getByRole('row', { name: /학급/ })).toHaveTextContent(/학급\s*1\s*0/))
   }, 30_000)
+})
+
+describe('fix 1: 막기와 화면 이동', () => {
+  function Shell({ p, show }: { p: PC; show: boolean }) {
+    return (
+      <MemoryRouter initialEntries={['/settings?tab=google']}>
+        <AppProviders db={p.db} fs={createMemoryFsAdapter()}>
+          <VaultSessionContext.Provider value={p.session}>
+            <SyncBlockHost />
+            <div className="layout" data-testid="shell">{show && <SyncSection />}</div>
+          </VaultSessionContext.Provider>
+        </AppProviders>
+      </MemoryRouter>
+    )
+  }
+
+  test('I1: 다시 암호화 중에 설정 화면이 사라져도 복구 코드를 보이고, 확인하면 다시 열고 새 DB에서 markRecoveryShown', async () => {
+    const user = userEvent.setup()
+    const a = await pc('A', PASS_A)
+    const target = await pc('T', PASS_A)
+    await markRecoveryPending(target.db)
+    const gate = deferred()
+    hooks.enable = async () => {
+      await gate.p
+      return { kind: 'second-rekeyed', counts: null, recoveryCode: 'LLLLL-MMMMM-NNNNN-PPPPP-QQQQQ', dbName: target.db.name, keyId: target.keyId, oldDeleted: true, notice: OLD_BACKUP_NOTICE, reopen: true, warnings: [], dropped: { rows: 0, files: 0 } }
+    }
+    const r = render(<Shell p={a} show />)
+    await startEnable(user, PASS_A)
+    expect(await screen.findByRole('dialog', { name: '동기화 작업 중' })).toBeInTheDocument()
+    // 막는 동안 앱 틀은 inert
+    expect(screen.getByTestId('shell')).toHaveAttribute('inert')
+    // 키보드로 다른 화면에 갔다(설정이 사라짐)
+    r.rerender(<Shell p={a} show={false} />)
+    gate.release()
+    const dlg = await screen.findByRole('dialog', { name: '새 복구 코드' })
+    expect(within(dlg).getByTestId('sync-recovery-code')).toHaveTextContent('LLLLL-MMMMM-NNNNN-PPPPP-QQQQQ')
+    expect(within(dlg).getByText(OLD_BACKUP_NOTICE)).toBeInTheDocument()
+    expect(getSyncBlock()).toBeNull()
+    expect(screen.getByTestId('shell')).toHaveAttribute('inert') // 코드를 보이는 동안에도 막는다
+    expect(a.session.reopen).not.toHaveBeenCalled()
+    await user.click(within(dlg).getByRole('button', { name: '적어 두었습니다. 다시 열기' }))
+    expect(a.session.reopen).toHaveBeenCalledTimes(1)
+    expect(heldRekey()).toBeNull()
+    expect(screen.getByTestId('shell')).not.toHaveAttribute('inert')
+    expect(hooks.log).toContain('resume:enable')
+    r.unmount()
+    // 다시 연 새 DB
+    mount(target, { banners: true })
+    await waitFor(async () => expect(await recoveryCodePending(target.db)).toBe(false))
+  })
+
+  test('m1: store-uncertain 뒤 옛 DB로 다시 열렸으면 이유를 띠로 알린다', async () => {
+    const user = userEvent.setup()
+    const a = await pc('A', PASS_A)
+    hooks.enable = async () => ({ kind: 'error', code: 'store-uncertain', recoveryCode: 'RRRRR-SSSSS-TTTTT-UUUUU-VVVVV', dbName: 'watson-other', reopen: true })
+    const first = mount(a)
+    await startEnable(user, PASS_A)
+    await waitFor(() => expect(a.session.reopen).toHaveBeenCalledTimes(1))
+    first.unmount()
+    mount(a, { banners: true })
+    expect(await screen.findByText(/동기화를 켜지 못했습니다/)).toBeInTheDocument()
+    expect(screen.queryByRole('dialog', { name: '새 복구 코드' })).toBeNull()
+  })
+
+  test('m5: 띠와 설정이 함께 있어도 열쇠 바뀜은 한 번만 본다', async () => {
+    const a = await pc('A', PASS_A)
+    await setSyncState(a.db, { enabled: true, firstMergeDone: true, rootId: 'root-xxxxxxxxxx', deviceName: '가상PC' })
+    hooks.checkKey = async () => ({ needPass: true })
+    mount(a, { banners: true })
+    await waitFor(() => expect(screen.getAllByText(KEY_CHANGED_TEXT)).toHaveLength(2))
+    await new Promise((r) => setTimeout(r, 100))
+    expect(hooks.log.filter((x) => x === 'checkKey')).toHaveLength(1)
+  })
 })

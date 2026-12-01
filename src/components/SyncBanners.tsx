@@ -9,7 +9,7 @@ import {
   type KeyChange,
 } from '../lib/sync/enable'
 import { syncWarningText, type SyncResult } from '../lib/sync/syncOnce'
-import { dropHeldRecoveryCode, heldRecoveryCode, recoveryPendingNow, syncStore } from '../lib/sync/syncUi'
+import { dropHeldRecoveryCode, heldRecoveryCode, recoveryPendingNow, syncStore, takeUncertainLost, UNCERTAIN_LOST_TEXT } from '../lib/sync/syncUi'
 import { getSyncRunState, onSyncState } from '../lib/sync/runner'
 import { SYNC_SETTINGS, useSyncView } from './SyncStatus'
 import { RecoveryCodeDialog } from './RecoveryCodeDialog'
@@ -57,25 +57,56 @@ export function KeyPassForm({ onDone }: { onDone: (notice: string) => void }) {
   )
 }
 
-/** 열쇠 바뀜: 처음과 동기화가 끝날 때마다 다시 본다. */
+/**
+ * 열쇠 바뀜: 처음과 동기화가 끝날 때마다 다시 본다. 띠와 설정이 함께 떠 있어도 드라이브는 한 번만 읽는다(모듈 하나가 결과를 나눈다).
+ */
+const kcShared = {
+  key: '',
+  value: null as KeyChange | null,
+  inflight: false,
+  again: false,
+  subs: new Set<() => void>(),
+  off: null as null | (() => void),
+  check: null as null | (() => Promise<KeyChange>),
+}
+function kcRun() {
+  const k = kcShared
+  if (!k.check) return
+  if (k.inflight) { k.again = true; return }
+  k.inflight = true
+  const key = k.key
+  k.check().then((v) => { if (k.key === key) { k.value = v; for (const f of [...k.subs]) f() } }, () => {}).finally(() => {
+    k.inflight = false
+    if (k.again) { k.again = false; kcRun() }
+  })
+}
 export function useKeyChange(enabled: boolean): [KeyChange | null, () => void] {
   const db = useDb()
   const session = useContext(VaultSessionContext)
-  const [kc, setKc] = useState<KeyChange | null>(null)
-  const [tick, setTick] = useState(0)
+  const [, rerender] = useState(0)
+  const key = enabled && session ? `${db.name}|${session.keyId}` : ''
   useEffect(() => {
-    if (!enabled || !session) { setKc(null); return }
-    let live = true
-    const check = () => {
-      const store = syncStore()
-      if (!store) return
-      checkKeyChange({ db, store, keyId: session.keyId, vault: session.current() }).then((r) => live && setKc(r), () => {})
+    if (!key || !session) return
+    const k = kcShared
+    const f = () => rerender((n) => n + 1)
+    if (k.key !== key) {
+      k.key = key
+      k.value = null
+      k.check = () => {
+        const store = syncStore()
+        return store ? checkKeyChange({ db, store, keyId: session.keyId, vault: session.current() }) : Promise.resolve({ needPass: false })
+      }
+      kcRun()
     }
-    check()
-    const off = onSyncState((e) => { if (e.state === 'idle' && e.result) check() })
-    return () => { live = false; off() }
-  }, [db, session, enabled, tick])
-  return [kc, () => setTick((t) => t + 1)]
+    k.subs.add(f)
+    f() // 렌더와 구독 사이에 온 결과를 놓치지 않게
+    if (!k.off) k.off = onSyncState((e) => { if (e.state === 'idle' && e.result) kcRun() })
+    return () => {
+      k.subs.delete(f)
+      if (!k.subs.size) { k.off?.(); k.off = null; k.key = ''; k.value = null; k.check = null }
+    }
+  }, [key, db, session])
+  return [key && kcShared.key === key ? kcShared.value : null, kcRun]
 }
 
 /** 홈 위 동기화 띠: 충돌 사본·학급 겹침·열쇠 바뀜·시계·복구 코드. 다시 연 DB에 맡긴 복구 코드도 여기서 보인다. */
@@ -89,6 +120,7 @@ export default function SyncBanners() {
   const [clock, setClock] = useState<string[]>(() => clockOf(getSyncRunState().result))
   const [held, setHeld] = useState<string | null>(() => (session ? heldRecoveryCode(db.name) : null))
   const [pending, setPending] = useState(false)
+  const [lost, setLost] = useState(() => takeUncertainLost())
 
   useEffect(() => onSyncState((e) => {
     // 받은 스냅숏이 있으면 그 결과로 바꾼다(아무것도 받지 않은 실행은 at을 보지 않았다)
@@ -98,6 +130,7 @@ export default function SyncBanners() {
     if (!session) return
     let live = true
     setHeld(heldRecoveryCode(db.name))
+    if (takeUncertainLost()) setLost(true)
     recoveryPendingNow(db).then((p) => live && setPending(p), () => {})
     return () => { live = false }
   }, [db, session, view])
@@ -178,6 +211,13 @@ export default function SyncBanners() {
             </div>
           ))}
         </>
+      )}
+      {lost && (
+        <div className="banner" role="status">
+          <span>{UNCERTAIN_LOST_TEXT}</span>
+          <Link to={SYNC_SETTINGS}>설정으로 이동</Link>
+          <button type="button" className="link banner-dismiss" onClick={() => setLost(false)}>닫기</button>
+        </div>
       )}
       {pending && !held && (
         <div className="banner" role="status">

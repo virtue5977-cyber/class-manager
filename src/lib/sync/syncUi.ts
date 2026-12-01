@@ -77,9 +77,17 @@ export function holdRecoveryCode(code: string, dbName: string): void { held = { 
 /** 이 DB 이름으로 맡긴 코드. 다른 DB가 열렸으면(저장이 안 됐다) 버린다: 그 코드는 vault에 없다. */
 export function heldRecoveryCode(dbName: string): string | null {
   if (!held) return null
-  if (held.dbName !== dbName) { held = null; return null }
+  if (held.dbName !== dbName) { held = null; uncertainLost = true; return null }
   return held.code
 }
+/** store-uncertain 뒤 옛 DB로 다시 열렸다(켜기가 저장되지 않았다): 띠가 한 번 이유를 알린다. */
+let uncertainLost = false
+export function takeUncertainLost(): boolean {
+  const v = uncertainLost
+  uncertainLost = false
+  return v
+}
+export const UNCERTAIN_LOST_TEXT = '동기화를 켜지 못했습니다: 열쇠 저장을 확인하지 못해 이 PC는 예전 자료 그대로 열었습니다. 설정에서 동기화를 다시 켜세요'
 export function dropHeldRecoveryCode(): void { held = null }
 export function noteRecoveryCodeSeen(dbName: string): void { seenFor = dbName }
 

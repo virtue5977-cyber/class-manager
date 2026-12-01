@@ -8,9 +8,9 @@ import { formatLocal, readSyncView, type SyncView } from '../lib/sync/syncUi'
 import { syncErrorText } from '../lib/sync/state'
 
 /** 러너 상태(onSyncState). 처음 값은 마지막 이벤트. */
-export function useSyncRun(): SyncRunEvent {
-  const [e, setE] = useState<SyncRunEvent>(() => getSyncRunState())
-  useEffect(() => onSyncState(setE), [])
+export function useSyncRun(): SyncRunEvent & { at: number } {
+  const [e, setE] = useState<SyncRunEvent & { at: number }>(() => ({ ...getSyncRunState(), at: Date.now() }))
+  useEffect(() => onSyncState((x) => setE({ ...x, at: Date.now() })), [])
   return e
 }
 
@@ -39,7 +39,9 @@ export default function SyncStatus() {
   }
   if (run.state === 'running') return <div className="sync-status" role="status">동기화 중…</div>
   const code = run.result?.error ?? view.lastError?.code
-  if (run.state === 'error' || view.lastError) {
+  // 실패 이벤트 뒤에 바꾸기·처음 합치기(러너 밖)가 성공했으면(lastOk가 더 늦고 오류 없음) 묵은 오류를 보이지 않는다
+  const stale = run.state === 'error' && !view.lastError && !!view.lastOk && Date.parse(view.lastOk) >= run.at
+  if ((run.state === 'error' && !stale) || view.lastError) {
     return (
       <div className="sync-status err">
         <button type="button" className="link" title={code ? syncErrorText(code) : undefined} onClick={go}>동기화 오류</button>

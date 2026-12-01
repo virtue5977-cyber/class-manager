@@ -36,3 +36,19 @@ test('Ctrl+2 는 달력으로', async () => {
   fireEvent.keyDown(window, { key: '2', code: 'Digit2', ctrlKey: true })
   expect(await screen.findByRole('heading', { name: '달력' })).toBeInTheDocument()
 })
+
+test('I1: 동기화 작업이 앱을 막는 동안 단축키는 아무것도 하지 않는다', async () => {
+  const { setSyncBlock } = await import('../lib/sync/syncBlock')
+  await renderAt('/')
+  await screen.findByRole('heading', { name: '홈' }).catch(() => null)
+  setSyncBlock('동기화를 켜는 중…')
+  try {
+    fireEvent.keyDown(window, { key: '2', code: 'Digit2', ctrlKey: true })
+    await new Promise((r) => setTimeout(r, 100))
+    expect(screen.queryByRole('heading', { name: '달력' })).toBeNull()
+  } finally {
+    setSyncBlock(null)
+  }
+  fireEvent.keyDown(window, { key: '2', code: 'Digit2', ctrlKey: true })
+  expect(await screen.findByRole('heading', { name: '달력' })).toBeInTheDocument()
+})
