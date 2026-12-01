@@ -774,30 +774,81 @@ describe('tombstoneGc (순수)', () => {
     ]
     expect(tombstoneGc(local, peers, now)).toEqual({ notes: ['n1', 'n5'], attendance: ['a1', 'a2'] })
   })
+})
 
-  describe('signal(취소)', () => {
-    test('listDevices가 취소 뒤에 풀리면 합치기·올리기 없이 SYNC_ABORTED로 끝나고 상태도 안 쓴다', async () => {
-      const w = await world()
-      const a = await w.pc('A')
-      const b = await w.pc('B')
-      await createClass(a.db, { school_year: 2026, grade: 1, class_no: 1 })
-      await a.sync()
-      await createClass(b.db, { school_year: 2026, grade: 2, class_no: 2 })
-      const before = await dump(b.db)
-      const files = w.d.files.size
-      let release!: () => void
-      const gate = new Promise<void>((r) => { release = r })
-      const slow = { ...w.store, listDevices: async (r: string) => { await gate; return w.store.listDevices(r) } } as DriveStore
+describe('signal(취소)', () => {
+  const metaOf = async (db: AppDB) => ({ st: await getSyncState(db), rows: await readRaw(db, 'sync_rows') })
+  /** 한 번 호출되면 들어왔음을 알리고 풀어 줄 때까지 기다리는 문. */
+  const gate = () => {
+    let enter!: () => void
+    let go!: (fail?: boolean) => void
+    const entered = new Promise<void>((r) => { enter = r })
+    const open = new Promise<boolean>((r) => { go = (f) => r(!!f) })
+    return { entered, enter, go, wait: async () => { enter(); return open } }
+  }
+  async function twoPcs() {
+    const w = await world()
+    const a = await w.pc('A')
+    const b = await w.pc('B')
+    await createClass(a.db, { school_year: 2026, grade: 1, class_no: 1 })
+    await a.sync()
+    await createClass(b.db, { school_year: 2026, grade: 2, class_no: 2 })
+    return { w, a, b }
+  }
+
+  test('(a) listDevices가 도는 중에 취소 → 풀려도 합치기·올리기 없음', async () => {
+    const { w, b } = await twoPcs()
+    const before = await dump(b.db)
+    const files = [...w.d.files.keys()].length
+    const g = gate()
+    const store = { ...w.store, listDevices: async (r: string) => { await g.wait(); return w.store.listDevices(r) } } as DriveStore
+    const ac = new AbortController()
+    const run = b.sync({ store, signal: ac.signal })
+    const settled = run.then(() => 'ok', (e: Error) => e.message)
+    await g.entered
+    ac.abort()
+    g.go()
+    expect(await settled).toBe('SYNC_ABORTED')
+    expect(await dump(b.db)).toEqual(before)
+    expect([...w.d.files.keys()].length).toBe(files)
+    const r = await b.sync() // 다음 번은 정상
+    expect(r.ok).toBe(true)
+    expect(r.pulled).toBe(1)
+  })
+
+  test('(b) uploadDevice·fileModifiedTime이 도는 중에 취소 → 풀려도 base·상태를 쓰지 않는다', async () => {
+    for (const which of ['uploadDevice', 'fileModifiedTime'] as const) {
+      const { w, b } = await twoPcs()
+      const g = gate()
+      const store = { ...w.store, [which]: async (...a: unknown[]) => { await g.wait(); return (w.store[which] as (...x: unknown[]) => unknown)(...a) } } as DriveStore
       const ac = new AbortController()
-      const run = b.sync({ store: slow, signal: ac.signal })
+      const settled = b.sync({ store, signal: ac.signal }).then(() => 'ok', (e: Error) => e.message)
+      await g.entered
+      const snap = await metaOf(b.db)
       ac.abort()
-      release()
-      await expect(run).rejects.toThrow('SYNC_ABORTED')
-      expect(await dump(b.db)).toEqual(before) // 합치기 없음, 상태 기록 없음
-      expect(w.d.files.size).toBe(files) // 올리기 없음
-      const r = await b.sync() // 다음 번은 정상
-      expect(r.ok).toBe(true)
-      expect(r.pulled).toBe(1)
-    })
+      g.go()
+      expect(await settled).toBe('SYNC_ABORTED')
+      const after = await metaOf(b.db)
+      expect(after.rows).toEqual(snap.rows) // markUploaded 없음
+      expect(after.st).toEqual(snap.st) // lastOk·lastUploadedMax·pendingUpload·upAtPending 그대로
+      expect(after.st.pendingUpload).toBe(true)
+    }
+  })
+
+  test('(c) 취소된 뒤 Drive 호출이 거부돼도 lastError를 쓰지 않는다', async () => {
+    for (const which of ['listDevices', 'uploadDevice'] as const) {
+      const { w, b } = await twoPcs()
+      const g = gate()
+      const store = { ...w.store, [which]: async () => { if (await g.wait()) throw new GoogleApiError(401, undefined, 'late') } } as unknown as DriveStore
+      const ac = new AbortController()
+      const settled = b.sync({ store, signal: ac.signal }).then(() => 'ok', (e: Error) => e.message)
+      await g.entered
+      const snap = await metaOf(b.db)
+      ac.abort()
+      g.go(true)
+      expect(await settled).toBe('SYNC_ABORTED')
+      expect((await metaOf(b.db)).st.lastError ?? null).toBe(snap.st.lastError ?? null)
+      expect(await metaOf(b.db)).toEqual(snap)
+    }
   })
 })

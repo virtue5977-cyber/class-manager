@@ -5,7 +5,7 @@ import { flushAll } from '../ui/flush'
 import { runExclusive } from './queue'
 import { setSyncState } from './state'
 import type { SyncResult } from './syncOnce'
-import { onSyncState, pauseSync, resumeSync, startSyncRunner, type SyncRunState } from './runner'
+import { getSyncRunState, onSyncState, pauseSync, resumeSync, startSyncRunner, type SyncRunState } from './runner'
 
 const OK: SyncResult = { ok: true, pulled: 0, merged: 0, conflicts: 0, uploaded: 0, files: { up: 0, down: 0 }, warnings: [], rootSwitched: false }
 const testDb = () => createDb('test-' + crypto.randomUUID())
@@ -279,6 +279,7 @@ describe('sync runner', () => {
     await vi.advanceTimersByTimeAsync(61_000)
     await tick()
     expect(seen).toEqual(['running', 'error'])
+    expect(getSyncRunState().error).toEqual(new Error('sync-timeout'))
     expect(backedUp).toBe(true)
     expect(run).toHaveBeenCalledTimes(1)
     un()
@@ -308,7 +309,15 @@ describe('sync runner', () => {
     const stop = startSyncRunner({ db, dek: new Uint8Array(32), keyId: 'k', store: {} as never, now: () => new Date(), syncFn: (async (p: { signal: AbortSignal }) => { sig = p.signal; return new Promise(() => {}) }) as never })
     await tick()
     expect(sig.aborted).toBe(false)
+    const seen: SyncRunState[] = []
+    const un = onSyncState((e) => seen.push(e.state))
+    let freed = false
+    void runExclusive(async () => { freed = true })
     stop()
     expect(sig.aborted).toBe(true)
+    await tick()
+    expect(freed).toBe(true) // 줄을 놓았다
+    expect(seen).toEqual(['idle']) // error가 아니라 idle
+    un()
   })
 })

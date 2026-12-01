@@ -99,7 +99,7 @@ export function startSyncRunner(p: SyncRunnerParams): () => void {
       emit({ state: 'running' })
       try {
         let hung: ReturnType<typeof setTimeout> | undefined
-        const timeout = new Promise<never>((_, rej) => { hung = setTimeout(() => { ac.abort(); rej(new Error('sync-timeout')) }, p.timeoutMs ?? RUN_TIMEOUT_MS)
+        const timeout = new Promise<never>((_, rej) => { hung = setTimeout(() => { rej(new Error('sync-timeout')); ac.abort() }, p.timeoutMs ?? RUN_TIMEOUT_MS)
           ac.signal.addEventListener('abort', () => rej(new Error('sync-aborted'))) // 멈추면 줄도 놓는다
         })
         const result = await Promise.race([fn({

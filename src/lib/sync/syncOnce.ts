@@ -518,7 +518,7 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
         ck()
         snap = await openWsync(dl, dek, e.deviceId, keyId)
       } catch (err) {
-        if (p.signal?.aborted) throw err
+        if (p.signal?.aborted) throw new Error('SYNC_ABORTED')
         if (err instanceof GoogleApiError && err.status === 404) { gcBlocked = true; continue } // 목록 뒤에 지워진 기기 파일
         if (err instanceof GoogleApiError) throw err
         const code = syncErrorCode(err)
@@ -536,12 +536,15 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
     // 3. 합치기 전 안전 백업(하루 한 번)
     ck()
     if (remotes.length && p.safetyBackup && state.lastSafetyBackup !== localDay(nowD)) {
+      let backedUp = false
       try {
         await p.safetyBackup()
-        await setSyncState(db, { lastSafetyBackup: localDay(nowD) })
+        backedUp = true
       } catch {
         warn('safety-backup-failed')
       }
+      ck()
+      if (backedUp) await setSyncState(db, { lastSafetyBackup: localDay(nowD) })
     }
 
     // 4. 하나의 병합 묶음으로 합친다
@@ -588,6 +591,7 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
       const local: Record<string, SyncRow[]> = {}
       for (const t of SYNC_TABLES) local[t] = ((await db.table(t).toArray()) as Row[]).filter((r) => r.deleted === true && syncableRow(t, r)).map((r) => view(t, r))
       const gone = tombstoneGc(local, gcPeers, nowD)
+      ck()
       if (Object.keys(gone).length) {
         await mergeWrite(db, [...SYNC_TABLES.map((t) => db.table(t))], async () => {
           for (const [t, ids] of Object.entries(gone)) {
@@ -623,6 +627,7 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
       ck()
       let upAt: string | null = null
       try { upAt = await store.fileModifiedTime(fileId) } catch { upAt = null }
+      ck() // 취소된 실행은 base·워터마크·상태를 쓰지 않는다(다음 실행이 pendingUpload로 다시 올린다)
       await markUploaded(db, key, tables, upAt ?? 'pending')
       if (!upAt) state = await setSyncState(db, { upAtPending: true })
       // 워터마크는 이 PC의 시계로만 올린다(남의 앞선 도장까지 올리면 그 아래로 찍힌 내 고침을 놓친다).
@@ -635,7 +640,7 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
     await setSyncState(db, { lastOk: now().toISOString(), lastError: null })
     return result
   } catch (e) {
-    if (p.signal?.aborted && e instanceof Error && e.message === 'SYNC_ABORTED') throw e // 취소된 실행은 상태를 쓰지 않는다
+    if (p.signal?.aborted) throw e instanceof Error && e.message === 'SYNC_ABORTED' ? e : new Error('SYNC_ABORTED') // 취소된 실행은 어떤 오류든 상태(lastError)를 쓰지 않는다
     const code = syncErrorCode(e)
     try { await setSyncState(db, { lastError: { code, at: now().toISOString() } }) } catch { /* 상태 저장 실패는 원래 오류를 가리지 않는다 */ }
     if (e instanceof GoogleApiError) return { ...result, ok: false, error: code }
