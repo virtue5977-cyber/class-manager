@@ -43,6 +43,8 @@ const drive = fakeDrive({ now: () => { lastT = Math.max(Date.now(), lastT + 1); 
 const ID_RE = /^[A-Za-z0-9_-]{10,200}$/
 const allowViolations = []
 const callCount = { api: 0, upload: 0, download: 0 }
+/** 드라이브로 보낸 모든 본문(업로드 바이트·api JSON). 덮어써 사라진 옛 바이트도 검사하려고 남긴다. */
+const sentLog = []
 function checkApiUrl(method, url) {
   const u = new URL(url, 'https://www.googleapis.com')
   const m = /^\/drive\/v3\/files(?:\/([^/]+))?$/.exec(u.pathname)
@@ -56,7 +58,9 @@ async function driveHandler(req, res) {
   const json = (o) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)) }
   if (u.pathname === '/drive/api') {
     callCount.api++
-    const { method, url, body } = JSON.parse((await readBody(req)).toString('utf8'))
+    const raw = await readBody(req)
+    sentLog.push({ label: 'api body', bytes: raw })
+    const { method, url, body } = JSON.parse(raw.toString('utf8'))
     checkApiUrl(method, url)
     const r = await drive.api(method, url, body)
     if (r.bytes) return json({ status: r.status, bytesB64: Buffer.from(r.bytes).toString('base64') })
@@ -67,7 +71,9 @@ async function driveHandler(req, res) {
     const fileId = u.searchParams.get('fileId') || undefined
     if (fileId !== undefined && !ID_RE.test(fileId)) allowViolations.push(`upload id ${fileId}`)
     const meta = JSON.parse(decodeURIComponent(req.headers['x-meta']))
-    const bytes = new Uint8Array(await readBody(req))
+    const buf = await readBody(req)
+    sentLog.push({ label: `upload ${meta.name ?? fileId}`, bytes: Buffer.concat([Buffer.from(req.headers['x-meta'], 'utf8'), buf]) })
+    const bytes = new Uint8Array(buf)
     return json(await drive.uploadResumable(meta, bytes, fileId))
   }
   if (u.pathname.startsWith('/drive/download/')) {
@@ -390,7 +396,6 @@ try {
   // PC2 암호구로는 드라이브 열쇠가 안 열린다 → 드라이브 암호구(첫 PC의 것)를 묻는다
   const dp = pc2.page.getByLabel('드라이브 암호구(첫 PC의 백업 암호구)')
   await dp.waitFor()
-  check('PC2: asks for the drive passphrase (own pass does not open the key file)', true)
   await dp.fill(PASS1)
   await pc2.page.getByRole('button', { name: '확인', exact: true }).click()
   const codeEl = pc2.page.getByTestId('sync-recovery-code')
@@ -500,6 +505,9 @@ try {
   }
   check(`synced tables equal on both PCs (${Object.keys(T1).length - 1} tables + attachment contents, ${rowsTotal} rows)`, diffs.length === 0, diffs.join(' | '))
   const live = (T, t) => T[t].map(([, j]) => JSON.parse(j)).filter((r) => !r.deleted)
+  const sizes = { ...Object.fromEntries(['classes', 'students', 'attendance', 'notes', 'note_files'].map((t) => [t, live(T1, t).length])), 'note_files:content': T1['note_files:content'].length }
+  check('compared tables are non-empty (classes 2, students 4, attendance 1, notes 4, note_files 1, attachment content 1)',
+    sizes.classes === 2 && sizes.students === 4 && sizes.attendance === 1 && sizes.notes === 4 && sizes.note_files === 1 && sizes['note_files:content'] === 1, JSON.stringify(sizes))
   check('both PCs have both classes and all 4 virtual students',
     live(T1, 'classes').length === 2 && live(T1, 'students').map((s) => s.name).sort().join() === [...NAMES1, ...NAMES2].sort().join())
 
@@ -507,18 +515,26 @@ try {
   const fs = driveFiles()
   const kinds = fs.reduce((m, f) => ({ ...m, [f.kind]: (m[f.kind] ?? 0) + 1 }), {})
   check('Drive layout: 1 root, 1 key, 2 .wsync, 1 .wfile', kinds.root === 1 && kinds.key === 1 && kinds.device === 2 && kinds.file === 1, JSON.stringify(kinds))
-  const hits = []
   let scanned = 0
-  const scan = (label, b) => { scanned += b.length; for (const w of SECRETS) if (b.includes(Buffer.from(w, 'utf8'))) hits.push(`${label}: ${w}`) }
-  // 대조: 검사기가 평문 행·평문 첨부 머리를 실제로 잡는지 먼저 본다(헛검사 방지)
-  const ctl = []
-  for (const w of SECRETS) if (Buffer.from(JSON.stringify({ name: NAMES1[0], text: '가상 사유 첫PC' }) + '가상첨부표식', 'utf8').includes(Buffer.from(w, 'utf8'))) ctl.push(w)
-  check('scanner control: finds virtual strings in a plaintext buffer', ctl.includes('가상학생') && ctl.includes(NAMES1[0]) && ctl.includes('가상첨부표식'))
+  /** 버퍼 하나에서 가상 글을 찾아 out에 넣는다. 대조와 실제 검사가 같은 함수를 쓴다. */
+  const scan = (out, label, b) => { scanned += b.length; for (const w of SECRETS) if (b.includes(Buffer.from(w, 'utf8'))) out.push(`${label}: ${w}`) }
+  // 대조(헛검사 방지): 실제 .wsync 사본 끝에 평문 행을 붙여 같은 scan()에 넣으면 잡혀야 한다
+  const wsync = [...drive.files.values()].find((f) => f.appProperties.watson === 'device' && f.bytes)
+  const ctlHits = []
+  scan(ctlHits, 'control', Buffer.concat([Buffer.from(wsync.bytes), Buffer.from(JSON.stringify({ name: NAMES1[0], text: '가상 사유 첫PC' }) + '가상첨부표식', 'utf8')]))
+  check('scanner control: scan() finds virtual strings planted in a copy of a .wsync', ['가상학생', NAMES1[0], '가상첨부표식'].every((w) => ctlHits.includes(`control: ${w}`)), `hits=${ctlHits.length}`)
+  scanned = 0
+  const hits = []
   for (const f of drive.files.values()) {
-    scan(`${f.name ?? f.id} meta`, Buffer.from(JSON.stringify({ name: f.name, appProperties: f.appProperties }), 'utf8'))
-    if (f.bytes) scan(f.name ?? f.id, Buffer.from(f.bytes))
+    scan(hits, `${f.name ?? f.id} meta`, Buffer.from(JSON.stringify({ name: f.name, appProperties: f.appProperties }), 'utf8'))
+    if (f.bytes) scan(hits, f.name ?? f.id, Buffer.from(f.bytes))
   }
   check(`Drive bytes (key file, .wsync, .wfile, names, appProperties; ${(scanned / 1048576).toFixed(1)}MB) contain none of ${SECRETS.length} virtual strings ('가상학생' etc.)`, hits.length === 0, hits.join(', '))
+  // 마지막 상태만이 아니라 지나간 모든 업로드·api 본문도(덮어쓴 옛 바이트까지)
+  scanned = 0
+  const sentHits = []
+  for (const x of sentLog) scan(sentHits, x.label, x.bytes)
+  check(`every upload/api body ever sent (${sentLog.length} bodies, ${(scanned / 1048576).toFixed(1)}MB) contains none of the virtual strings`, sentLog.length > 0 && sentHits.length === 0, sentHits.slice(0, 5).join(', '))
   const keyFile = fs.find((f) => f.kind === 'key')
   const kfText = Buffer.from(drive.bytesOf(keyFile.id)).toString('utf8')
   check('key file: JSON with keyId of PC1, no DEK in clear', JSON.parse(kfText).keyId === pc1.keyId && !/dekB64/.test(kfText))
