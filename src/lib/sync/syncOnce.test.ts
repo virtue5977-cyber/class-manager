@@ -774,4 +774,30 @@ describe('tombstoneGc (순수)', () => {
     ]
     expect(tombstoneGc(local, peers, now)).toEqual({ notes: ['n1', 'n5'], attendance: ['a1', 'a2'] })
   })
+
+  describe('signal(취소)', () => {
+    test('listDevices가 취소 뒤에 풀리면 합치기·올리기 없이 SYNC_ABORTED로 끝나고 상태도 안 쓴다', async () => {
+      const w = await world()
+      const a = await w.pc('A')
+      const b = await w.pc('B')
+      await createClass(a.db, { school_year: 2026, grade: 1, class_no: 1 })
+      await a.sync()
+      await createClass(b.db, { school_year: 2026, grade: 2, class_no: 2 })
+      const before = await dump(b.db)
+      const files = w.d.files.size
+      let release!: () => void
+      const gate = new Promise<void>((r) => { release = r })
+      const slow = { ...w.store, listDevices: async (r: string) => { await gate; return w.store.listDevices(r) } } as DriveStore
+      const ac = new AbortController()
+      const run = b.sync({ store: slow, signal: ac.signal })
+      ac.abort()
+      release()
+      await expect(run).rejects.toThrow('SYNC_ABORTED')
+      expect(await dump(b.db)).toEqual(before) // 합치기 없음, 상태 기록 없음
+      expect(w.d.files.size).toBe(files) // 올리기 없음
+      const r = await b.sync() // 다음 번은 정상
+      expect(r.ok).toBe(true)
+      expect(r.pulled).toBe(1)
+    })
+  })
 })

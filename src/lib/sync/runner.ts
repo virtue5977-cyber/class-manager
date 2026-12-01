@@ -80,6 +80,7 @@ export function startSyncRunner(p: SyncRunnerParams): () => void {
   let stopped = false
   let running = false
   let queued: Promise<void> | null = null
+  let ctrl: AbortController | undefined
   let remembered = false
   let quiet: ReturnType<typeof setTimeout> | undefined
 
@@ -94,18 +95,21 @@ export function startSyncRunner(p: SyncRunnerParams): () => void {
       if (!st.enabled || !st.firstMergeDone) return
       remembered = false
       running = true
+      const ac = (ctrl = new AbortController())
       emit({ state: 'running' })
       try {
         let hung: ReturnType<typeof setTimeout> | undefined
-        const timeout = new Promise<never>((_, rej) => { hung = setTimeout(() => rej(new Error('sync-timeout')), p.timeoutMs ?? RUN_TIMEOUT_MS) })
+        const timeout = new Promise<never>((_, rej) => { hung = setTimeout(() => { ac.abort(); rej(new Error('sync-timeout')) }, p.timeoutMs ?? RUN_TIMEOUT_MS)
+          ac.signal.addEventListener('abort', () => rej(new Error('sync-aborted'))) // 멈추면 줄도 놓는다
+        })
         const result = await Promise.race([fn({
           db: p.db, dek: p.dek, keyId: p.keyId, store: p.store, now: p.now,
           deviceName: p.deviceName ?? st.deviceName ?? 'PC', appVersion: p.appVersion ?? APP_VERSION,
-          ...(p.safetyBackup ? { safetyBackup: p.safetyBackup } : {}),
+          ...(p.safetyBackup ? { safetyBackup: p.safetyBackup } : {}), signal: ac.signal,
         }), timeout]).finally(() => clearTimeout(hung))
         emit(result.ok ? { state: 'idle', result } : { state: 'error', result })
       } catch (error) {
-        emit({ state: 'error', error })
+        emit(stopped ? { state: 'idle' } : { state: 'error', error })
       } finally {
         running = false
       }
@@ -153,6 +157,7 @@ export function startSyncRunner(p: SyncRunnerParams): () => void {
 
   return () => {
     stopped = true
+    ctrl?.abort()
     clearTimeout(quiet)
     clearInterval(timer)
     Dexie.on('storagemutated').unsubscribe(onMutated as never)

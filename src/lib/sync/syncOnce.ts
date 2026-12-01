@@ -57,6 +57,8 @@ export interface SyncOnceParams {
   appVersion: string
   /** 합치기 전 안전 백업(백업 폴더가 있을 때만 넘긴다). 하루 한 번만 부른다. */
   safetyBackup?: () => Promise<void>
+  /** 취소 신호. 안전한 지점에서만 확인해 SYNC_ABORTED로 끝낸다(병합 묶음 안에서는 확인하지 않는다). */
+  signal?: AbortSignal
 }
 
 const WARNING_TEXT: Record<string, string> = {
@@ -357,11 +359,12 @@ async function hasLocalContent(db: AppDB, f: NoteFileRec): Promise<boolean> {
   return (await db.note_blobs.bulkGet(blobIds(f))).every(Boolean)
 }
 
-async function downloadAttachments(db: AppDB, dek: Uint8Array, store: SyncOnceParams['store'], root: string, warn: (w: string) => void): Promise<number> {
+async function downloadAttachments(db: AppDB, dek: Uint8Array, store: SyncOnceParams['store'], root: string, warn: (w: string) => void, ck: () => void): Promise<number> {
   let down = 0
   const files = ((await db.note_files.toArray()) as NoteFileRec[]).filter((f) => !f.deleted).sort(byId)
   for (const f of files) {
     if (await hasLocalContent(db, f)) continue
+    ck()
     let sealed: Uint8Array
     try {
       sealed = await store.downloadFile(root, f.id)
@@ -379,6 +382,7 @@ async function downloadAttachments(db: AppDB, dek: Uint8Array, store: SyncOncePa
       continue
     }
     const { rows, chunks } = await sealBlobRows(db, f.id, bytes) // 묶음 밖에서 암호화
+    ck()
     await mergeWrite(db, [db.note_files, db.note_blobs], async () => {
       const cur = await db.note_files.get(f.id)
       if (!cur || cur.deleted || cur.size !== f.size) return
@@ -391,7 +395,7 @@ async function downloadAttachments(db: AppDB, dek: Uint8Array, store: SyncOncePa
   return down
 }
 
-async function uploadAttachments(db: AppDB, dek: Uint8Array, store: SyncOnceParams['store'], root: string, warn: (w: string) => void): Promise<number> {
+async function uploadAttachments(db: AppDB, dek: Uint8Array, store: SyncOnceParams['store'], root: string, warn: (w: string) => void, ck: () => void): Promise<number> {
   let up = 0
   const have = await store.listFileIds(root)
   const files = ((await db.note_files.toArray()) as NoteFileRec[]).filter((f) => !f.deleted && !have.has(f.id)).sort(byId)
@@ -404,6 +408,7 @@ async function uploadAttachments(db: AppDB, dek: Uint8Array, store: SyncOncePara
       warn('attachment-local-bad')
       continue
     }
+    ck()
     await store.uploadFile(root, f.id, sealFile(dek, f.id, bytes))
     up++
   }
@@ -451,25 +456,30 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
   const result: SyncResult = { ok: true, pulled: 0, merged: 0, conflicts: 0, uploaded: 0, files: { up: 0, down: 0 }, warnings: [], rootSwitched: false }
   const warn = (w: string) => { if (!result.warnings.includes(w)) result.warnings.push(w) }
   const me = state.deviceId
+  const ck = () => { if (p.signal?.aborted) throw new Error('SYNC_ABORTED') }
 
   try {
+    ck()
     // 합치기 전에 dirty를 적어 둔다(묶음 밖). tw 뒤에 찍힌 고침은 모두 tw보다 늦다.
     const tw = Date.now()
     const wasDirty = await isDirty(db)
 
     // 1. 루트: 가장 오래된 것으로 모인다. 목록에 실제로 보인 다른 루트만 지운다(옮겨 간 루트는 절대 안 지움).
     const rr = await store.resolveRoot(state.rootId)
+    ck()
     let root = state.rootId
     if (rr.switched && rr.rootId !== state.rootId) {
       root = rr.rootId
       result.rootSwitched = true
       state = await setSyncState(db, { rootId: root, seen: {}, pendingUpload: true })
     }
-    for (const loser of rr.losers) if (loser !== root) await store.deleteRoot(loser)
+    for (const loser of rr.losers) if (loser !== root) { ck(); await store.deleteRoot(loser) }
 
     // 2. 기기 목록
     const nowD = now()
-    const entries = (await store.listDevices(root)).sort((a, b) => (a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : a.fileId < b.fileId ? -1 : 1))
+    const listed = await store.listDevices(root)
+    ck()
+    const entries = listed.sort((a, b) => (a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : a.fileId < b.fileId ? -1 : 1))
     const own = entries.find((e) => e.deviceId === me)
     const known = new Map((state.devices ?? []).map((d) => [d.deviceId, d]))
     // 지난 업로드의 드라이브 시각을 못 읽었으면 지금 내 파일 시각으로 채운다(그 뒤 내 파일을 고친 것은 나뿐이고 아직 안 올렸다).
@@ -504,8 +514,11 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
       if (!changed && !gcDue) continue
       let snap: Snapshot
       try {
-        snap = await openWsync(await store.downloadDevice(e.fileId), dek, e.deviceId, keyId)
+        const dl = await store.downloadDevice(e.fileId)
+        ck()
+        snap = await openWsync(dl, dek, e.deviceId, keyId)
       } catch (err) {
+        if (p.signal?.aborted) throw err
         if (err instanceof GoogleApiError && err.status === 404) { gcBlocked = true; continue } // 목록 뒤에 지워진 기기 파일
         if (err instanceof GoogleApiError) throw err
         const code = syncErrorCode(err)
@@ -521,6 +534,7 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
     }
 
     // 3. 합치기 전 안전 백업(하루 한 번)
+    ck()
     if (remotes.length && p.safetyBackup && state.lastSafetyBackup !== localDay(nowD)) {
       try {
         await p.safetyBackup()
@@ -533,6 +547,7 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
     // 4. 하나의 병합 묶음으로 합친다
     let nonTake = false
     let students = new Set<string>()
+    ck()
     if (remotes.length) {
       const m = await mergeRemotes(db, key, remotes, wasDirty, me)
       result.pulled = remotes.length
@@ -555,7 +570,9 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
     }
 
     // 6. 없는 첨부를 받는다
-    result.files.down = await downloadAttachments(db, dek, store, root, warn)
+    ck()
+    result.files.down = await downloadAttachments(db, dek, store, root, warn, ck)
+    ck()
 
     // 학급 겹침 안내(§7.5: 자동으로 합치지 않는다)
     const classKeys = new Set<string>()
@@ -588,7 +605,9 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
     const needUpload = wasDirty || nonTake || reconciled || result.rootSwitched || !own || !!state.pendingUpload
     if (needUpload) {
       if (!state.pendingUpload) state = await setSyncState(db, { pendingUpload: true })
-      result.files.up = await uploadAttachments(db, dek, store, root, warn)
+      ck()
+      result.files.up = await uploadAttachments(db, dek, store, root, warn, ck)
+      ck()
       const tb = Date.now()
       const tables = await readOwnTables(db)
       const extraStore = await loadExtraStore(db)
@@ -597,9 +616,11 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
       const seen: Record<string, string> = {}
       for (const [k, v] of Object.entries(state.seen)) if (k !== me) seen[k] = v
       const bytes = await buildWsync({ dek, app: appVersion, deviceId: me, deviceName, keyId, at: now().toISOString(), tables, extra, seen })
+      ck()
       const fileId = await store.uploadDevice(root, me, bytes, own?.fileId)
       result.uploaded = 1
       // 'up' base의 upAt = 이 업로드 뒤 내 파일의 드라이브 시각. 못 읽으면 'pending'으로 두고 다음 번 목록에서 채운다.
+      ck()
       let upAt: string | null = null
       try { upAt = await store.fileModifiedTime(fileId) } catch { upAt = null }
       await markUploaded(db, key, tables, upAt ?? 'pending')
@@ -614,6 +635,7 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
     await setSyncState(db, { lastOk: now().toISOString(), lastError: null })
     return result
   } catch (e) {
+    if (p.signal?.aborted && e instanceof Error && e.message === 'SYNC_ABORTED') throw e // 취소된 실행은 상태를 쓰지 않는다
     const code = syncErrorCode(e)
     try { await setSyncState(db, { lastError: { code, at: now().toISOString() } }) } catch { /* 상태 저장 실패는 원래 오류를 가리지 않는다 */ }
     if (e instanceof GoogleApiError) return { ...result, ok: false, error: code }

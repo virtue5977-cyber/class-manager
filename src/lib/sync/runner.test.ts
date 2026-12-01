@@ -283,4 +283,32 @@ describe('sync runner', () => {
     expect(run).toHaveBeenCalledTimes(1)
     un()
   })
+
+  test('fix2: 5분 시간 초과 때 그 실행의 signal을 취소한다. 다음 실행은 새 signal', async () => {
+    const signals: AbortSignal[] = []
+    const db = testDb()
+    await setSyncState(db, { enabled: true, firstMergeDone: true })
+    const run = vi.fn(async (p: { signal?: AbortSignal }) => { signals.push(p.signal!); return p.signal!.aborted ? OK : new Promise<SyncResult>(() => {}) })
+    stops.push(startSyncRunner({ db, dek: new Uint8Array(32), keyId: 'k', store: {} as never, now: () => new Date(), syncFn: run as never }))
+    await tick()
+    expect(signals[0].aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 1000)
+    await tick()
+    expect(signals[0].aborted).toBe(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await tick()
+    expect(signals).toHaveLength(2)
+    expect(signals[1].aborted).toBe(false)
+  })
+
+  test('fix2: 러너를 멈추면 도는 실행의 signal을 취소한다', async () => {
+    let sig!: AbortSignal
+    const db = testDb()
+    await setSyncState(db, { enabled: true, firstMergeDone: true })
+    const stop = startSyncRunner({ db, dek: new Uint8Array(32), keyId: 'k', store: {} as never, now: () => new Date(), syncFn: (async (p: { signal: AbortSignal }) => { sig = p.signal; return new Promise(() => {}) }) as never })
+    await tick()
+    expect(sig.aborted).toBe(false)
+    stop()
+    expect(sig.aborted).toBe(true)
+  })
 })
