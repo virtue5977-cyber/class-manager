@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState, type FormEvent } from 'react'
+import { useContext, useEffect, useState, useSyncExternalStore, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { useDb } from '../app/context'
 import { useLive } from '../lib/ui/useLive'
@@ -11,6 +11,7 @@ import {
 import { syncWarningText, type SyncResult } from '../lib/sync/syncOnce'
 import { dropHeldRecoveryCode, heldRecoveryCode, recoveryPendingNow, syncStore, takeUncertainLost, UNCERTAIN_LOST_TEXT } from '../lib/sync/syncUi'
 import { getSyncRunState, onSyncState } from '../lib/sync/runner'
+import { heldRekey, subscribeSyncBlock } from '../lib/sync/syncBlock'
 import { SYNC_SETTINGS, useSyncView } from './SyncStatus'
 import { RecoveryCodeDialog } from './RecoveryCodeDialog'
 
@@ -121,6 +122,8 @@ export default function SyncBanners() {
   const [held, setHeld] = useState<string | null>(() => (session ? heldRecoveryCode(db.name) : null))
   const [pending, setPending] = useState(false)
   const [lost, setLost] = useState(() => takeUncertainLost())
+  // 다시 암호화로 맡긴 코드(SyncBlockHost가 보인다): 보이는 동안·확인한 뒤 '못 보였다' 띠를 다시 본다
+  const rekey = useSyncExternalStore(subscribeSyncBlock, heldRekey)
 
   useEffect(() => onSyncState((e) => {
     // 받은 스냅숏이 있으면 그 결과로 바꾼다(아무것도 받지 않은 실행은 at을 보지 않았다)
@@ -133,7 +136,7 @@ export default function SyncBanners() {
     if (takeUncertainLost()) setLost(true)
     recoveryPendingNow(db).then((p) => live && setPending(p), () => {})
     return () => { live = false }
-  }, [db, session, view])
+  }, [db, session, view, rekey])
 
   const counts = useLive(async () => {
     if (!on) return { copies: 0, noteCopies: 0, dupClass: false }

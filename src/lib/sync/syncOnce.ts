@@ -382,7 +382,8 @@ async function downloadAttachments(db: AppDB, dek: Uint8Array, store: SyncOncePa
       continue
     }
     const { rows, chunks } = await sealBlobRows(db, f.id, bytes) // 묶음 밖에서 암호화
-    ck()
+    // 다 받은 첨부는 취소를 보기 전에 저장한다(final review I2): 받기 하나가 실행 시간을 넘겨도 다음 실행이 이어 간다.
+    // 같은 파일 id·크기일 때만 쓰는 멱등 쓰기이고(지웠거나 바뀌었으면 버린다), 새 네트워크 호출은 다음 파일의 ck() 뒤에만 한다.
     await mergeWrite(db, [db.note_files, db.note_blobs], async () => {
       const cur = await db.note_files.get(f.id)
       if (!cur || cur.deleted || cur.size !== f.size) return
@@ -572,11 +573,6 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
       if (r.created || r.updated || r.removed || r.staled) reconciled = true
     }
 
-    // 6. 없는 첨부를 받는다
-    ck()
-    result.files.down = await downloadAttachments(db, dek, store, root, warn, ck)
-    ck()
-
     // 학급 겹침 안내(§7.5: 자동으로 합치지 않는다)
     const classKeys = new Set<string>()
     for (const c of await db.classes.toArray()) {
@@ -605,7 +601,7 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
       state = await setSyncState(db, { lastGc: nowD.toISOString() })
     }
 
-    // 7. 올리기
+    // 6. 올리기
     const needUpload = wasDirty || nonTake || reconciled || result.rootSwitched || !own || !!state.pendingUpload
     if (needUpload) {
       if (!state.pendingUpload) state = await setSyncState(db, { pendingUpload: true })
@@ -637,6 +633,12 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
       // 받기만 했다: 올리지 않는다. 받은 행은 base(at)로 dirty에서 빠지고, 워터마크는 dirty를 잰 때(tw)까지만 올린다.
       state = await setSyncState(db, { lastUploadedMax: maxIso(state.lastUploadedMax, iso(tw - 1)) })
     }
+
+    // 7. 없는 첨부를 받는다: 이 PC 스냅숏을 올린 뒤에(final review I2). 큰 첨부 하나가 오래 걸려 취소돼도
+    //    이 PC의 고침은 이미 다른 PC로 갔고, 다 받은 첨부는 저장돼 다음 실행이 이어 받는다.
+    ck()
+    result.files.down = await downloadAttachments(db, dek, store, root, warn, ck)
+    ck()
     await setSyncState(db, { lastOk: now().toISOString(), lastError: null })
     return result
   } catch (e) {

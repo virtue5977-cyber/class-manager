@@ -29,7 +29,8 @@ function acquire(db: AppDB, classId: string, listener: (logs: CounselingLogRec[]
     m.set(classId, entry)
     entry.sub = liveQuery(() => readClassLogs(db, classId)).subscribe({
       next: (v) => { entry.value = v; entry.listeners.forEach((f) => f(v)) },
-      error: () => {},
+      // 오류로 끝난 구독은 다시 오지 않는다: 항목을 버려 다음에 붙는 곳이 새로 읽게 한다(배지가 붙잡고 있어도, final review M11)
+      error: () => { if (m!.get(classId) === entry) m!.delete(classId) },
     })
   }
   e.listeners.add(listener)
@@ -39,7 +40,7 @@ function acquire(db: AppDB, classId: string, listener: (logs: CounselingLogRec[]
     entry.listeners.delete(listener)
     if (entry.listeners.size === 0) {
       entry.sub?.unsubscribe()
-      m!.delete(classId)
+      if (m!.get(classId) === entry) m!.delete(classId) // 오류로 버린 옛 항목이 새 항목을 지우지 않게
     }
   }
 }

@@ -189,7 +189,7 @@ describe('꺼져 있을 때', () => {
     expect((await getSyncState(a.db)).enabled).toBe(false)
   }, 30_000)
 
-  test('두 번째 PC(다른 열쇠): 드라이브 암호구를 묻고, 틀리면 WRONG_DRIVE_PASS, 맞으면 복구 코드를 보인 뒤 다시 연다 → 새 DB에서 처음 합치기', async () => {
+  test('두 번째 PC(다른 열쇠): 드라이브 암호구를 묻고, 틀리면 WRONG_DRIVE_PASS, 맞으면 곧바로 다시 열고 새 DB에서 복구 코드를 보인 뒤 처음 합치기', async () => {
     const user = userEvent.setup()
     const a = await pc('A', PASS_A)
     await seed(a, 1)
@@ -205,27 +205,28 @@ describe('꺼져 있을 때', () => {
     await user.clear(screen.getByLabelText('드라이브 암호구(첫 PC의 백업 암호구)'))
     await user.type(screen.getByLabelText('드라이브 암호구(첫 PC의 백업 암호구)'), PASS_A)
     await user.click(screen.getByRole('button', { name: '확인' }))
+    // final I1: 다시 암호화가 끝나면 닫힌 옛 DB에 머물지 않고 곧바로 다시 연다(코드는 맡겨 둔다)
+    await waitFor(() => expect(b.session.reopen).toHaveBeenCalledTimes(1), { timeout: 20_000 })
+    expect(screen.queryByTestId('sync-recovery-code')).toBeNull()
+    expect(hooks.log).toContain('pause:enable')
+    expect(hooks.log).toContain('resume:enable')
+
+    // VaultGate가 새 DB로 다시 열었다: 새 DB에서 코드를 보인다
+    first.unmount()
+    const b2 = await reopened(b, a.keyId, a.dek)
+    expect(await recoveryCodePending(b2.db)).toBe(true)
+    mount(b2)
     const codeBox = await screen.findByTestId('sync-recovery-code', {}, { timeout: 20_000 })
     const code = codeBox.textContent!
     expect(code).toMatch(/^[A-Z0-9]{5}(-[A-Z0-9]{5}){4}$/)
     expect(screen.getByText(OLD_BACKUP_NOTICE)).toBeInTheDocument()
-    // 아직 다시 열지 않았다: 코드를 본 뒤에만
-    expect(b.session.reopen).not.toHaveBeenCalled()
     // 새 복구 코드로 드라이브 DEK가 풀린다
     const vault = b.stored[b.stored.length - 1]
     expect(vault.keyId).toBe(a.keyId)
     const rraw = await recoveryKeyRaw(code, fromBase64(vault.recovery!.salt), vault.recovery!.iter)
     expect(unwrapDek(vault.recovery!, rraw, vault.keyId, 'recovery')).toEqual(a.dek)
-    await user.click(screen.getByRole('button', { name: '적어 두었습니다. 다시 열기' }))
-    expect(b.session.reopen).toHaveBeenCalledTimes(1)
-    expect(hooks.log).toContain('pause:enable')
-    expect(hooks.log).toContain('resume:enable')
-
-    // VaultGate가 새 DB로 다시 열었다
-    first.unmount()
-    const b2 = await reopened(b, a.keyId, a.dek)
-    expect(await recoveryCodePending(b2.db)).toBe(true)
-    mount(b2)
+    await user.click(screen.getByRole('button', { name: '적어 두었습니다' }))
+    expect(b2.session.reopen).not.toHaveBeenCalled()
     expect(await screen.findByRole('heading', { name: '처음 합치기' })).toBeInTheDocument()
     await waitFor(async () => expect(await recoveryCodePending(b2.db)).toBe(false))
     expect(screen.queryByText(RECOVERY_PENDING_TEXT)).toBeNull()
@@ -275,14 +276,32 @@ describe('EnableResult·ReplaceResult 갈래', () => {
     expect(screen.getByRole('button', { name: /^드라이브 자료로 바꾸기\(권장: 이 PC 자료가 더 적습니다\)$/ })).toBeInTheDocument()
   })
 
-  test('second-rekeyed, counts null·경고: 코드와 경고를 보이고, 본 뒤에 다시 연다', async () => {
-    const { user, a } = await go({ kind: 'second-rekeyed', counts: null, recoveryCode: 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE', dbName: 'watson-xx', keyId: 'k2', oldDeleted: false, notice: OLD_BACKUP_NOTICE, reopen: true, warnings: ['old-db', 'counts'], dropped: { rows: 1, files: 2 } })
-    expect(await screen.findByTestId('sync-recovery-code')).toHaveTextContent('AAAAA-BBBBB-CCCCC-DDDDD-EEEEE')
-    expect(screen.getByText(/예전 자료 정리는 다음에 Watson을 열 때 마칩니다/)).toBeInTheDocument()
-    expect(screen.getByText(/풀 수 없던 기록 1개/)).toBeInTheDocument()
-    expect(a.session.reopen).not.toHaveBeenCalled()
-    await user.click(screen.getByRole('button', { name: '적어 두었습니다. 다시 열기' }))
-    expect(a.session.reopen).toHaveBeenCalledTimes(1)
+  test('final I1: second-rekeyed, counts null·경고: 곧바로 다시 열고(닫힌 옛 DB에 머물지 않음), 새 DB에서 코드와 경고를 보인다', async () => {
+    const user = userEvent.setup()
+    const a = await pc('A', PASS_A)
+    const target = await pc('T', PASS_A)
+    await markRecoveryPending(target.db)
+    hooks.enable = async () => ({ kind: 'second-rekeyed', counts: null, recoveryCode: 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE', dbName: target.db.name, keyId: target.keyId, oldDeleted: false, notice: OLD_BACKUP_NOTICE, reopen: true, warnings: ['old-db', 'counts'], dropped: { rows: 1, files: 2 } })
+    const first = mount(a)
+    await startEnable(user, PASS_A)
+    await waitFor(() => expect(a.session.reopen).toHaveBeenCalledTimes(1))
+    // 닫힌 옛 DB 위에서는 코드를 보이지 않는다(그 DB로는 PIN 잠금을 풀 수 없다)
+    expect(screen.queryByRole('dialog', { name: '새 복구 코드' })).toBeNull()
+    expect(heldRekey()).not.toBeNull()
+    first.unmount()
+    mount(target, { banners: true })
+    const dlg = await screen.findByRole('dialog', { name: '새 복구 코드' })
+    expect(within(dlg).getByTestId('sync-recovery-code')).toHaveTextContent('AAAAA-BBBBB-CCCCC-DDDDD-EEEEE')
+    expect(within(dlg).getByText(/예전 자료 정리는 다음에 Watson을 열 때 마칩니다/)).toBeInTheDocument()
+    expect(within(dlg).getByText(/풀 수 없던 기록 1개/)).toBeInTheDocument()
+    // 코드를 보이는 동안 '복구 코드를 보이지 못했다' 띠는 내지 않는다
+    expect(screen.queryByText(RECOVERY_PENDING_TEXT)).toBeNull()
+    await user.click(within(dlg).getByRole('button', { name: '적어 두었습니다' }))
+    await waitFor(async () => expect(await recoveryCodePending(target.db)).toBe(false))
+    expect(target.session.reopen).not.toHaveBeenCalled()
+    expect(heldRekey()).toBeNull()
+    expect(screen.queryByRole('dialog', { name: '새 복구 코드' })).toBeNull()
+    await waitFor(() => expect(screen.queryByText(RECOVERY_PENDING_TEXT)).toBeNull())
   })
 
   test('store-uncertain: 곧바로 다시 열고, 다시 연 DB가 새 DB면 띠가 복구 코드를 보인 뒤 markRecoveryShown', async () => {
@@ -487,7 +506,7 @@ describe('fix 1: 막기와 화면 이동', () => {
     )
   }
 
-  test('I1: 다시 암호화 중에 설정 화면이 사라져도 복구 코드를 보이고, 확인하면 다시 열고 새 DB에서 markRecoveryShown', async () => {
+  test('I1(S8)+final I1: 다시 암호화 중에 설정 화면이 사라져도 곧바로 다시 열고, 새 DB에서 코드를 보인 뒤 그 DB에 markRecoveryShown', async () => {
     const user = userEvent.setup()
     const a = await pc('A', PASS_A)
     const target = await pc('T', PASS_A)
@@ -505,21 +524,39 @@ describe('fix 1: 막기와 화면 이동', () => {
     // 키보드로 다른 화면에 갔다(설정이 사라짐)
     r.rerender(<Shell p={a} show={false} />)
     gate.release()
+    // 설정 화면이 없어도 곧바로 다시 연다(닫힌 옛 DB 위에 머물지 않는다)
+    await waitFor(() => expect(a.session.reopen).toHaveBeenCalledTimes(1))
+    expect(getSyncBlock()).toBeNull()
+    expect(screen.queryByRole('dialog', { name: '새 복구 코드' })).toBeNull()
+    expect(screen.getByTestId('shell')).toHaveAttribute('inert') // 다시 열릴 때까지 막는다
+    expect(hooks.log).toContain('resume:enable')
+    r.unmount()
+    // 다시 연 새 DB: 코드를 보이는 동안 막고, 확인하면 이 DB에서 표시를 지우고 풀어 준다
+    render(<Shell p={target} show={false} />)
     const dlg = await screen.findByRole('dialog', { name: '새 복구 코드' })
     expect(within(dlg).getByTestId('sync-recovery-code')).toHaveTextContent('LLLLL-MMMMM-NNNNN-PPPPP-QQQQQ')
     expect(within(dlg).getByText(OLD_BACKUP_NOTICE)).toBeInTheDocument()
-    expect(getSyncBlock()).toBeNull()
-    expect(screen.getByTestId('shell')).toHaveAttribute('inert') // 코드를 보이는 동안에도 막는다
-    expect(a.session.reopen).not.toHaveBeenCalled()
-    await user.click(within(dlg).getByRole('button', { name: '적어 두었습니다. 다시 열기' }))
-    expect(a.session.reopen).toHaveBeenCalledTimes(1)
+    expect(screen.getByTestId('shell')).toHaveAttribute('inert')
+    await user.click(within(dlg).getByRole('button', { name: '적어 두었습니다' }))
+    await waitFor(async () => expect(await recoveryCodePending(target.db)).toBe(false))
+    expect(target.session.reopen).not.toHaveBeenCalled()
     expect(heldRekey()).toBeNull()
     expect(screen.getByTestId('shell')).not.toHaveAttribute('inert')
-    expect(hooks.log).toContain('resume:enable')
+  })
+
+  test('final I1: 다시 연 DB가 새 DB도 옛 DB도 아니면 맡긴 코드를 버리고 앱을 막지 않는다', async () => {
+    const user = userEvent.setup()
+    const a = await pc('A', PASS_A)
+    const other = await pc('O', PASS_A)
+    hooks.enable = async () => ({ kind: 'second-rekeyed', counts: null, recoveryCode: 'XXXXX-YYYYY-ZZZZZ-22222-33333', dbName: 'watson-elsewhere', keyId: 'k9', oldDeleted: true, notice: OLD_BACKUP_NOTICE, reopen: true, warnings: [], dropped: { rows: 0, files: 0 } })
+    const r = render(<Shell p={a} show />)
+    await startEnable(user, PASS_A)
+    await waitFor(() => expect(a.session.reopen).toHaveBeenCalledTimes(1))
     r.unmount()
-    // 다시 연 새 DB
-    mount(target, { banners: true })
-    await waitFor(async () => expect(await recoveryCodePending(target.db)).toBe(false))
+    render(<Shell p={other} show={false} />)
+    await waitFor(() => expect(heldRekey()).toBeNull())
+    expect(screen.queryByRole('dialog', { name: '새 복구 코드' })).toBeNull()
+    expect(screen.getByTestId('shell')).not.toHaveAttribute('inert')
   })
 
   test('m1: store-uncertain 뒤 옛 DB로 다시 열렸으면 이유를 띠로 알린다', async () => {

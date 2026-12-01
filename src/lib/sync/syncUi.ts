@@ -9,7 +9,8 @@ import { getDesktop } from '../desktop/bridge'
 import { newRecoveryCode, recoveryKeyRaw, wrapDek, RECOVERY_ITER, type VaultPayload } from '../vault/keys'
 import type { VaultSession } from '../vault/rewrapContext'
 import { createDriveStore, type DriveStore } from './driveStore'
-import { markRecoveryPending, markRecoveryShown, recoveryCodePending, type Counts } from './enable'
+import { markRecoveryPending, recoveryCodePending, type Counts } from './enable'
+import { heldRekey } from './syncBlock'
 import type { SyncDevice, SyncErrorCode } from './state'
 
 /** 시험이 바꿔 끼운다(목록 다시 보기 지연 없이). */
@@ -70,8 +71,6 @@ export const total = (c: Counts) => c.classes + c.students + c.records + c.notes
 
 /** store-uncertain: 다시 연 DB가 이 이름이면 띠가 코드를 보인다. */
 let held: { code: string; dbName: string } | null = null
-/** second-rekeyed: 화면이 코드를 보였고 사용자가 확인했다. 다시 연 DB(이 이름)에서 markRecoveryShown. */
-let seenFor: string | null = null
 
 export function holdRecoveryCode(code: string, dbName: string): void { held = { code, dbName } }
 /** 이 DB 이름으로 맡긴 코드. 다른 DB가 열렸으면(저장이 안 됐다) 버린다: 그 코드는 vault에 없다. */
@@ -89,14 +88,13 @@ export function takeUncertainLost(): boolean {
 }
 export const UNCERTAIN_LOST_TEXT = '동기화를 켜지 못했습니다: 열쇠 저장을 확인하지 못해 이 PC는 예전 자료 그대로 열었습니다. 설정에서 동기화를 다시 켜세요'
 export function dropHeldRecoveryCode(): void { held = null }
-export function noteRecoveryCodeSeen(dbName: string): void { seenFor = dbName }
 
-/** 다시 열기 전에 본 코드면 표시를 지운다. 그다음 아직 못 보였는지 돌려준다. */
+/**
+ * 다시 암호화로 만든 새 복구 코드를 아직 보이지 못했는가. 코드를 맡겨 두고 보이는 중(heldRekey)이면 거짓:
+ * SyncBlockHost가 지금 보이고, 확인하면 열린 DB에서 markRecoveryShown 한다(second-rekeyed, final review I1).
+ */
 export async function recoveryPendingNow(db: AppDB): Promise<boolean> {
-  if (seenFor === db.name) {
-    await markRecoveryShown(db)
-    seenFor = null
-  }
+  if (heldRekey()?.dbName === db.name) return false
   return recoveryCodePending(db)
 }
 

@@ -294,8 +294,10 @@ describe('syncOnce', () => {
     await B.sync()
     await sleep()
     await saveNoteContent(A.db, n.id, { title: 'A 늦게', blocks: n.blocks }) // A가 이긴다
-    const failing = { ...w.store, downloadFile: async () => { throw new GoogleApiError(429, undefined, 'x') } }
+    // 합친 뒤·스냅숏 올리기 전의 실패(final review I2 뒤로 첨부 받기는 올리기 뒤라, 올리기 단계의 첫 Drive 호출에 넣는다)
+    const failing = { ...w.store, listFileIds: async () => { throw new GoogleApiError(429, undefined, 'x') } }
     expect(await A.sync({ store: failing })).toMatchObject({ ok: false, error: 'rate', uploaded: 0 })
+    expect((await getSyncState(A.db)).pendingUpload).toBe(true)
     expect((await A.db.notes.get(n.id))?.title).toBe('A 늦게')
     expect((await A.sync()).uploaded).toBe(1)
     await B.sync()
@@ -850,5 +852,77 @@ describe('signal(취소)', () => {
       expect((await metaOf(b.db)).st.lastError ?? null).toBe(snap.st.lastError ?? null)
       expect(await metaOf(b.db)).toEqual(snap)
     }
+  })
+
+  // final review I2: 첨부 하나가 실행 시간(5분)을 넘겨도 이 PC 올리기가 막히지 않고, 다 받은 첨부는 남는다.
+  async function slowAttachment() {
+    const w = await world()
+    const A = await w.pc('A'), B = await w.pc('B')
+    const n = await createNote(A.db, '큰 첨부 노트')
+    const bytes = Uint8Array.from({ length: 4000 }, (_, i) => (i * 17 + 3) & 0xff)
+    const f = await attachFile(A.db, n.id, { name: '가상큰파일.pdf', mime: 'application/pdf', bytes })
+    await A.sync()
+    const t = await addTodo(B.db, ['B가 쓴 할 일'])
+    return { w, A, B, f, bytes, t }
+  }
+  /** downloadFile이 도는 중에 취소(러너의 5분 시간 초과와 같다)되고, 그 뒤에 받기가 끝나는 실행. */
+  async function abortDuringDownload(w: World, B: PC) {
+    const g = gate()
+    let calls = 0
+    const store = { ...w.store, downloadFile: async (r: string, id: string) => { calls++; await g.wait(); return w.store.downloadFile(r, id) } } as DriveStore
+    const ac = new AbortController()
+    const settled = B.sync({ store, signal: ac.signal }).then(() => 'ok', (e: Error) => e.message)
+    await g.entered
+    ac.abort()
+    g.go()
+    return { result: await settled, calls: () => calls }
+  }
+
+  test('I2: 첨부 받기가 실행 시간을 넘겨 취소돼도 이 PC 스냅숏은 먼저 올라가 다른 PC가 받는다', async () => {
+    const { w, A, B, t } = await slowAttachment()
+    const stBefore = await getSyncState(B.db)
+    const r = await abortDuringDownload(w, B)
+    expect(r.result).toBe('SYNC_ABORTED')
+    const st = await getSyncState(B.db)
+    expect(st.pendingUpload).toBe(false) // 올리기는 받기 전에 끝났다
+    expect(st.lastOk).toBe(stBefore.lastOk) // 취소된 실행은 성공으로 적지 않는다
+    expect(st.lastError ?? null).toBe(stBefore.lastError ?? null)
+    await A.sync()
+    expect(await A.db.todos.get(t.id)).toBeDefined()
+  })
+
+  test('I2: 첨부 받기가 Drive 오류로 실패해도 이 PC 스냅숏은 이미 올라갔다(오류는 그대로 알린다)', async () => {
+    const { w, A, B, t } = await slowAttachment()
+    const failing = { ...w.store, downloadFile: async () => { throw new GoogleApiError(429, undefined, 'x') } } as DriveStore
+    expect(await B.sync({ store: failing })).toMatchObject({ ok: false, error: 'rate', uploaded: 1 })
+    expect((await getSyncState(B.db)).pendingUpload).toBe(false)
+    await A.sync()
+    expect(await A.db.todos.get(t.id)).toBeDefined()
+  })
+
+  test('I2: 다 받은 첨부는 취소 확인 전에 저장되어 다음 실행이 다시 받지 않는다', async () => {
+    const { w, B, f, bytes } = await slowAttachment()
+    const r1 = await abortDuringDownload(w, B)
+    expect(r1.result).toBe('SYNC_ABORTED')
+    expect(r1.calls()).toBe(1)
+    expect((await readFile(B.db, f.id)).bytes).toEqual(bytes)
+    // 다음 실행: 받을 것이 없고, 성공으로 끝난다
+    const spy = vi.spyOn(w.store, 'downloadFile')
+    const r2 = await B.sync()
+    expect(r2.ok).toBe(true)
+    expect(r2.files.down).toBe(0)
+    expect(spy).not.toHaveBeenCalled()
+    expect((await getSyncState(B.db)).lastOk).toBeDefined()
+  })
+
+  test('I2: 받는 중에 취소된 첨부는 받기가 끝나도 다음 첨부를 받지 않는다(취소 뒤 새 네트워크 호출 없음)', async () => {
+    const { w, A, B } = await slowAttachment()
+    const n2 = await createNote(A.db, '두 번째 첨부 노트')
+    await attachFile(A.db, n2.id, { name: '두번째.bin', mime: 'application/octet-stream', bytes: new Uint8Array([4, 5, 6]) })
+    await A.sync()
+    const r = await abortDuringDownload(w, B)
+    expect(r.result).toBe('SYNC_ABORTED')
+    expect(r.calls()).toBe(1)
+    expect(await B.db.note_blobs.count()).toBeGreaterThan(0)
   })
 })

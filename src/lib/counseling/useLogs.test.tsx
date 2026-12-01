@@ -1,4 +1,5 @@
 import { render, screen, waitFor, act } from '@testing-library/react'
+import { vi } from 'vitest'
 import { createDb } from '../db/schema'
 import { createMemoryFsAdapter } from '../fs/memory'
 import { AppProviders } from '../../app/context'
@@ -69,4 +70,26 @@ test('같은 학급을 쓰는 훅은 하나의 구독을 나누고, 모두 떠�
   expect(logSubscriberCount(db, c.id)).toBe(1)
   b.unmount()
   expect(logSubscriberCount(db, c.id)).toBe(0)
+})
+
+test('final review M11: 읽기 오류로 끊긴 공유 구독은 버린다. 배지가 붙잡고 있어도 페이지를 다시 열면 새로 읽는다', async () => {
+  const { db, c } = await seed()
+  const where = db.students.where.bind(db.students)
+  let fail = true
+  const spy = vi.spyOn(db.students, 'where').mockImplementation(((...a: Parameters<typeof where>) => {
+    if (fail) throw new Error('주입한 읽기 오류')
+    return where(...a)
+  }) as typeof db.students.where)
+  const pinned = render(<Count db={db} classId={c.id} />) // 사이드바 배지처럼 늘 붙어 있는 쪽
+  const page = render(<Count db={db} classId={c.id} />)
+  await act(async () => { await new Promise((r) => setTimeout(r, 50)) })
+  expect(screen.getAllByText('건수 읽는 중')).toHaveLength(2)
+  fail = false
+  page.unmount()
+  render(<Count db={db} classId={c.id} />) // 페이지를 다시 연다
+  expect(await screen.findByText('건수 2')).toBeInTheDocument()
+  // 오류 난 옛 항목의 정리가 새 항목을 지우지 않는다
+  pinned.unmount()
+  expect(logSubscriberCount(db, c.id)).toBe(1)
+  spy.mockRestore()
 })

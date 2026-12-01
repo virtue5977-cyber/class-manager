@@ -1,5 +1,5 @@
 // 설정 > 구글 계정 > 여러 PC 동기화(spec §7.5·§7.7·§7.8, S8). 계약은 task-S6-report.md 'UI contract for S8'.
-import { useContext, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useContext, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useDb, useFs } from '../../app/context'
 import { VaultSessionContext } from '../../lib/vault/rewrapContext'
@@ -15,7 +15,7 @@ import { syncWarningText } from '../../lib/sync/syncOnce'
 import {
   formatLocal, holdRecoveryCode, makeNewRecoveryCode, recoveryPendingNow, safetyTargetFor, syncStore, thisDeviceName, total,
 } from '../../lib/sync/syncUi'
-import { holdRekey, setSyncBlock, setSyncBlockProgress } from '../../lib/sync/syncBlock'
+import { heldRekey, holdRekey, setSyncBlock, setSyncBlockProgress, subscribeSyncBlock } from '../../lib/sync/syncBlock'
 import { useSyncRun, useSyncView } from '../../components/SyncStatus'
 import { KeyPassForm, useKeyChange } from '../../components/SyncBanners'
 import { RecoveryCodeDialog } from '../../components/RecoveryCodeDialog'
@@ -65,6 +65,7 @@ export default function SyncSection() {
   const on = !!view?.enabled
   const merging = (on && !view?.firstMergeDone) || mergeOpen
   const [kc, recheck] = useKeyChange(on && !!view?.firstMergeDone)
+  const rekey = useSyncExternalStore(subscribeSyncBlock, heldRekey)
 
   useEffect(() => {
     if (params.get('section') === 'sync') box.current?.scrollIntoView?.({ block: 'start' })
@@ -73,7 +74,7 @@ export default function SyncSection() {
     let live = true
     recoveryPendingNow(db).then((p) => live && setPending(p), () => {})
     return () => { live = false }
-  }, [db, view])
+  }, [db, view, rekey])
 
   // 처음 합치기 화면: 켜기 결과의 개수가 없으면(다시 연 뒤 등) 드라이브에서 다시 센다
   const loadCounts = async () => {
@@ -140,10 +141,12 @@ export default function SyncSection() {
         if (r.notice) setMsg(r.notice)
         return
       case 'second-rekeyed':
-        // 지금 DB는 닫혔다. 코드와 다시 열기는 늘 떠 있는 SyncBlockHost가 맡는다(이 화면이 사라져도 남게).
+        // 지금 DB는 닫혔다: 그 위에 머물지 않고 곧바로 다시 연다(final review I1, store-uncertain과 같은 길).
+        // 코드는 모듈에 맡기고, 다시 연 새 DB에서 늘 떠 있는 SyncBlockHost가 보인다(PIN 잠금은 새 DB로 동작한다).
         passRef.current = ''
         setStep({ k: 'reopening' })
-        holdRekey({ recoveryCode: r.recoveryCode, dbName: r.dbName, notice: r.notice, warnings: r.warnings, dropped: r.dropped })
+        holdRekey({ recoveryCode: r.recoveryCode, dbName: r.dbName, notice: r.notice, warnings: r.warnings, dropped: r.dropped, from: db })
+        session!.reopen()
         return
       case 'need-drive-pass':
         setStep({ k: 'drive-pass' })
