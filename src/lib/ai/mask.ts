@@ -6,10 +6,27 @@ export interface Masked {
   map: Record<string, string>
 }
 
-/** 주민등록번호(생년월일 6자리-뒤 7자리, 붙여 쓴 것도). 앞 6자리가 날짜 꼴일 때만(ISBN 등 제외) */
-const RRN_RE = /\b\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])-?[1-4]\d{6}\b/g
+/** 주민·외국인등록번호(생년월일 6자리-뒤 7자리, 붙이거나 띄어 쓴 것도). 앞 6자리가 날짜 꼴일 때만(ISBN 등 제외) */
+const RRN_RE = /\b\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\s?[-–—]?\s?[1-8]\d{6}\b/g
+/** 계좌번호: 은행 이름이나 '계좌' 바로 뒤의 숫자만. 자릿수는 isAccount에서 본다. */
+const ACCOUNT_RE = /((?:계좌(?:번호)?|은행|뱅크|농협|신협|수협|축협|새마을금고|우체국|신한|국민|하나|우리|기업)\s*[:：]?\s*)(\d{2,16}(?:-\d{2,8}){0,4})(?![\d-])/g
+const isAccount = (s: string) => s.replace(/-/g, '').length >= 10 && !/^0\d{1,2}-?\d{3,4}-?\d{4}$/.test(s)
+/** 주소: 시·군·구(또는 '주소' 이름표) 뒤의 길 이름·지번, 그리고 '○○아파트 101동 202호' 꼴 */
+const REGION = '(?:(?:서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주)|(?!(?:혹|다|역|즉|잠|필|임|택|동|표|제|게|반드|몇|축|야|농|배|탁|족|친|요|연|입|출|도|기|가|누|창|한|수)[시군구도](?![가-힣]))[가-힣]{1,7}[시군구도])'
+const NUM = '\\d{1,4}(?:-\\d{1,4})?'
+const ROAD = `(?!(?:앞으|따|서|별|바|스스|새|주|그대|대|제대|함부|실제|억지|학교|집으|대표|번호)로\\s)[가-힣A-Za-z0-9.·]{1,14}?(?:대로|로|길)\\s?(?:${NUM}번?길\\s?)?${NUM}(?!\\d|\\s?(?:[월일시분명개회차번점권장쪽반]|학년|교시|시간|정거장))`
+const LOT = `(?:[가-힣]{1,6}[읍면]\\s+)?[가-힣]{1,6}\\d?[동리가]\\s?${NUM}(?:번지)?(?!\\d|\\s?[월일시분명개회차번점권장쪽반동호])`
+const UNIT = '\\d{1,4}동\\s*\\d{1,5}호'
+const BUILDING = '[가-힣A-Za-z0-9]{1,14}(?:아파트|빌라|타운|맨션|오피스텔|주택)'
+const DETAIL = `(?:\\s*,?\\s*(?:${BUILDING}\\s*)?(?:${UNIT}|\\d{1,5}호)|\\s*,?\\s*${BUILDING}(?![가-힣]))?(?:\\s*\\([가-힣0-9, ]{2,20}\\))?`
+const ADDRESS_RE = new RegExp(
+  `(?<![가-힣])(?:${REGION}\\s+){1,4}(?:[가-힣]{1,6}[읍면동]\\s+)?(?:${ROAD}|${LOT})${DETAIL}` +
+    `|(?<=(?:주소|거주지|사는 ?곳)\\s*[:：]?\\s*)(?:[가-힣]{1,7}\\s+){0,4}?${ROAD}${DETAIL}` +
+    `|(?:${BUILDING}\\s*)?(?<!\\d)${UNIT}`,
+  'g',
+)
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g
-const PHONE_RE = /\+82[-. ]?\d{1,2}[-. ]?\d{3,4}[-. ]?\d{4}\b|\b01[016789][-. ]?\d{3,4}[-. ]?\d{4}\b|\b0\d{1,2}[-. ]\d{3,4}[-. ]\d{4}\b|\b\d{3,4}-\d{4}\b/g
+const PHONE_RE = /\+82[-. ]?\d{1,2}[-. ]?\d{3,4}[-. ]?\d{4}\b|\b01[016789][-. ]?\d{3,4}[-. ]?\d{4}\b|\b0(?:50\d|\d{1,2})[-. ]\d{3,4}[-. ]\d{4}\b|\b\d{3,4}-\d{4}\b/g
 /** 학번: "학번 1503", "1503번"처럼 학번으로 보이는 것만(연도·금액은 그대로) */
 const STUDENT_NO_RE = /(?<=학번\s*:?\s*)\d{4,5}\b|\b\d{4,5}(?=번)/g
 
@@ -50,22 +67,45 @@ export function nameForms(full: string): string[] {
   return forms
 }
 
+/** "김 민수", "김 민 수"처럼 띄어 쓴 명단 이름을 붙여 쓴다(성만 남지 않게). 낱말 중간에서 시작하는 것은 이름이 아니다. */
+function joinSpacedNames(text: string, names: string[]): string {
+  let s = text
+  for (const name of new Set(names.map((x) => role(x).full.replace(/\s+/g, '')))) {
+    if (!/^[가-힣]{2,}$/.test(name)) continue
+    // 두 글자 이름은 보통 말과 겹치기 쉬워("이 준비물") 부르는 말이 뒤따를 때만
+    const after = name.length === 2 ? '(?=\\s*(?:학생|군|양|님|어머니|아버지|보호자|학부모)(?![가-힣]{2}))' : ''
+    s = s.replace(new RegExp(`(?<![가-힣])${[...name].join('[ \\t]{0,2}')}${after}`, 'g'), name)
+  }
+  return s
+}
+
 /**
- * 명단 이름(성 뗀 이름·"지훈이" 꼴 포함)을 학생A…로, 전화번호·학번을 [전화1]·[번호1]로 바꾼다.
+ * 명단 이름(성 뗀 이름·"지훈이" 꼴 포함)을 학생A…로, 전화·학번·주민·메일·계좌·주소를 [전화1]·[번호1]… 로 바꾼다.
  * 같은 학생의 여러 꼴은 같은 가명이 되고, 되돌릴 때는 글에 처음 나온 꼴로 돌린다(지훈이 → 지훈).
  */
 export function maskText(text: string, names: string[], map: Record<string, string> = {}): Masked {
   const out: Record<string, string> = { ...map }
   const reverse = new Map(Object.entries(out).map(([k, v]) => [v, k]))
   const count = (p: string) => Object.keys(out).filter((k) => k.startsWith(p)).length
-  let n = { phone: count('[전화'), no: count('[번호'), rrn: count('[주민'), mail: count('[메일') }
-  let s = text.replace(RRN_RE, (m) => {
+  let n = { phone: count('[전화'), no: count('[번호'), rrn: count('[주민'), mail: count('[메일'), account: count('[계좌'), address: count('[주소') }
+  let s = joinSpacedNames(text, names).replace(RRN_RE, (m) => {
     const t = `[주민${++n.rrn}]`
     out[t] = m
     return t
   })
   s = s.replace(EMAIL_RE, (m) => {
     const t = `[메일${++n.mail}]`
+    out[t] = m
+    return t
+  })
+  s = s.replace(ACCOUNT_RE, (all, label: string, value: string) => {
+    if (!isAccount(value)) return all
+    const t = `[계좌${++n.account}]`
+    out[t] = value
+    return label + t
+  })
+  s = s.replace(ADDRESS_RE, (m) => {
+    const t = `[주소${++n.address}]`
     out[t] = m
     return t
   })
@@ -139,14 +179,14 @@ export function unmaskText(text: string, map: Record<string, string>): string {
 /** 밖(구글 등)으로 보내는 글에서 학생 이름을 ○○로(되돌리지 않음). "민수가" 같은 꼴도. */
 export function hideNames(text: string, names: string[]): string {
   const forms = [...new Set(names.flatMap((n) => nameForms(role(n).full)))].sort((a, b) => b.length - a.length)
-  let s = text
+  let s = joinSpacedNames(text, names)
   for (const f of forms) s = s.replace(new RegExp(escapeRe(f), 'g'), '○○')
   return s.replace(/○○이(?=[가는를와랑의도에])/g, '○○')
 }
 
 /** 밖(구글 캘린더 등)으로 보내는 글: 이름은 ○○, 전화·주민번호·메일은 [전화]·[주민]·[메일](되돌리지 않음). */
 /** 밖으로 보낼 때(되돌리지 않음)는 지역번호·휴대폰 꼴만 전화로 본다: '2025-2026 학년도', '1400-1600' 같은 범위는 그대로 */
-const PHONE_EXPORT_RE = /\+82[-. ]?\d{1,2}[-. ]?\d{3,4}[-. ]?\d{4}\b|\b01[016789][-. ]?\d{3,4}[-. ]?\d{4}\b|\b0\d{1,2}[-. ]\d{3,4}[-. ]\d{4}\b/g
+const PHONE_EXPORT_RE = /\+82[-. ]?\d{1,2}[-. ]?\d{3,4}[-. ]?\d{4}\b|\b01[016789][-. ]?\d{3,4}[-. ]?\d{4}\b|\b0(?:50\d|\d{1,2})[-. ]\d{3,4}[-. ]\d{4}\b/g
 
 export function hideForExport(text: string, names: string[]): string {
   return hideNames(text.replace(RRN_RE, '[주민]').replace(EMAIL_RE, '[메일]').replace(PHONE_EXPORT_RE, '[전화]'), names)

@@ -71,3 +71,62 @@ test('학생과 보호자의 이름 끝이 같아도 섞지 않는다(김민수 
   expect(m.text).toBe('학생A 어머니(보호자A)와 통화')
   expect(unmaskText(m.text, m.map)).toBe('민수 어머니(이민수)와 통화')
 })
+
+/** 가린 뒤 되돌리면 원래 글이 나오는지까지 본다(띄어 쓴 이름은 붙여서 돌아온다). */
+const hides = (text: string, secret: RegExp, names: string[] = [], back = text) => {
+  const m = maskText(text, names)
+  expect(m.text).not.toMatch(secret)
+  expect(unmaskText(m.text, m.map)).toBe(back)
+  return m.text
+}
+const keeps = (text: string, names: string[] = []) => expect(maskText(text, names).text).toBe(text)
+
+test('외국인등록번호·띄어 쓴 주민등록번호도 가린다', async () => {
+  const { hideForExport } = await import('./mask')
+  expect(hides('외국인등록번호 120305-7123456', /7123456/)).toBe('외국인등록번호 [주민1]')
+  hides('주민 120305 - 3123456', /3123456/)
+  hides('주민 120305–6123456', /6123456/)
+  expect(hideForExport('등록번호 120305-7123456', [])).toBe('등록번호 [주민]')
+})
+
+test('명단 이름을 띄어 써도 성까지 가린다', async () => {
+  const { hideNames } = await import('./mask')
+  expect(hides('김 민수 어머니와 통화, 김 민 수', /김|민/, ['김민수'], '김민수 어머니와 통화, 김민수')).toBe('학생A 어머니와 통화, 학생A')
+  hides('남궁 민수가 결석', /남궁/, ['남궁민수'], '남궁민수가 결석')
+  hides('이 준 학생 상담', /준/, ['이준'], '이준 학생 상담')
+  expect(hideNames('김 민수 상담', ['김민수'])).toBe('○○ 상담')
+})
+
+test('띄어 쓴 이름처럼 보이는 보통 말은 그대로', () => {
+  keeps('이 준비물을 챙기세요', ['이준'])
+  expect(maskText('같이 서연이를 도움', ['이서연']).text).toBe('같이 학생A를 도움')
+})
+
+test('주소를 가린다', () => {
+  expect(hides('주소: 경기도 수원시 팔달구 가상로 12, 101동 202호', /경기|수원|가상로|101|202/)).toBe('주소: [주소1]')
+  hides('집은 서울 강서구 화곡로13길 100-2 (화곡동)이고', /강서구|화곡/)
+  hides('경남 가상군 가상면 가상리 123-4번지로 이사', /가상|123/)
+  hides('가상아파트 101동 1203호에 삶', /가상|1203/)
+  hides('주소 : 가상대로 1503번길 7', /1503|가상/)
+  const m = maskText('주소: 수원시 가상로 12 어머니 010-1234-5678', [])
+  expect(m.text).toBe('주소: [주소1] 어머니 [전화1]')
+})
+
+test('주소처럼 보이는 보통 말은 그대로', () => {
+  for (const t of ['앞으로 3일 동안 따로 2명씩 서로 5개', '다시 바로 3번 문제', '학교로 10시까지', '축구 대표로 12명 선발', '1동 청소, 2학년 3반', '친구 집으로 2 정거장',
+    '주소를 다시 확인하고 3월 2일까지 제출']) keeps(t)
+})
+
+test('계좌번호를 가린다(전화번호와 섞지 않게)', () => {
+  expect(hides('계좌: 농협 302-1234-5678-91', /302|5678/)).toBe('계좌: 농협 [계좌1]')
+  hides('국민은행 123456-04-123456으로 입금', /123456/)
+  hides('계좌번호 1002345678901', /1002345/)
+  expect(maskText('우리 010-1234-5678', []).text).toBe('우리 [전화1]')
+  keeps('우리 2026-12-30 체험학습, 하나 10000원')
+})
+
+test('안심번호(050)의 뒷자리가 남지 않는다', async () => {
+  const { hideForExport } = await import('./mask')
+  expect(maskText('안심번호 0504-1234-5678', []).text).toBe('안심번호 [전화1]')
+  expect(hideForExport('안심번호 0504-1234-5678', [])).toBe('안심번호 [전화]')
+})

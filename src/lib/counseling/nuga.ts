@@ -29,7 +29,7 @@ export function checkNuga(text: string, o: { targetName: string; source: string;
   const w: string[] = []
   if (o.targetName && text.includes(o.targetName)) w.push(`학생 본인 이름(${o.targetName})이 들어 있습니다.`)
   if (/학생[A-Z]\d*/.test(text)) w.push('가명(학생A 등)이 남아 있습니다.')
-  if (/\[(전화|번호)\d*\]/.test(text)) w.push('가린 번호 표시([전화]·[번호])가 남아 있습니다.')
+  if (/\[(전화|번호|주민|메일|계좌|주소)\d*\]/.test(text)) w.push('가린 표시([전화]·[주소] 등)가 남아 있습니다.')
   const terms = DIAGNOSIS_TERMS.filter((t) => text.includes(t))
   if (terms.length) w.push(`진단 용어가 있습니다: ${terms.join(', ')}`)
   if (o.maxChars && text.length > o.maxChars) w.push(`최대 ${o.maxChars}자를 넘었습니다(${text.length}자).`)
