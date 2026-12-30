@@ -10,7 +10,8 @@ import {
   ENABLE_ERROR_TEXT, KEY_CHANGED_TEXT, NO_ROOT_TEXT, RECOVERY_PENDING_TEXT, RECREATE_KEY_TEXT, REKEY_NEEDED_TEXT, WRONG_DRIVE_PASS,
   type EnableParams, type EnableResult, type MergeCounts, type ReplaceResult, type SkippedPeer,
 } from '../../lib/sync/enable'
-import { syncErrorText } from '../../lib/sync/state'
+import { syncErrorDetailAt, syncErrorText, type SyncErrorCode } from '../../lib/sync/state'
+import { ipcMessage } from '../../lib/notes/folders'
 import { syncWarningText } from '../../lib/sync/syncOnce'
 import {
   formatLocal, holdRecoveryCode, makeNewRecoveryCode, recoveryPendingNow, safetyTargetFor, syncStore, thisDeviceName, total,
@@ -23,7 +24,8 @@ import { RecoveryCodeDialog } from '../../components/RecoveryCodeDialog'
 type Step = { k: 'idle' } | { k: 'pass' } | { k: 'drive-pass' } | { k: 'no-root' } | { k: 'recreate' } | { k: 'reopening' }
 type Ask = 'replace' | 'disconnect' | 'recovery' | { remove: string; name: string } | null
 
-const errText = (e: unknown) => (e instanceof Error && e.message ? e.message : String(e))
+const errText = ipcMessage
+const withDetail = (code: SyncErrorCode, detail?: string) => `${syncErrorText(code)}${detail ? ` (자세히: ${detail})` : ''}`
 const ROWS: [keyof MergeCounts['local'], string][] = [['classes', '학급'], ['students', '학생'], ['records', '누가기록'], ['notes', '노트']]
 const shortId = (id: string) => id.slice(0, 8)
 
@@ -130,7 +132,7 @@ export default function SyncSection() {
         passRef.current = ''
         setStep({ k: 'idle' })
         setMsg(`첫 PC로 켰습니다. 드라이브에 Watson 자료가 없어 이 PC 자료로 시작합니다. 다른 PC에서 이미 동기화를 켰다면: ${NO_ROOT_TEXT}`)
-        if (r.sync && !r.sync.ok && r.sync.error) setError(syncErrorText(r.sync.error))
+        if (r.sync && !r.sync.ok && r.sync.error) setError(withDetail(r.sync.error, r.sync.errorDetail))
         requestSync()
         return
       case 'second-same-key':
@@ -167,7 +169,7 @@ export default function SyncSection() {
         if (r.code === 'wrong-drive-pass') { setStep({ k: 'drive-pass' }); setError(WRONG_DRIVE_PASS); return }
         if (r.code === 'no-root-visible') { setStep({ k: 'no-root' }); setError(NO_ROOT_TEXT); return }
         if (r.code === 'wrong-pass') setStep({ k: 'pass' })
-        setError(r.code === 'drive' && r.drive ? syncErrorText(r.drive) : ENABLE_ERROR_TEXT[r.code])
+        setError(r.code === 'drive' && r.drive ? withDetail(r.drive, r.driveDetail) : ENABLE_ERROR_TEXT[r.code])
     }
   }
 
@@ -183,7 +185,7 @@ export default function SyncSection() {
   function showReplace(r: ReplaceResult, done: string) {
     if (r.kind === 'done') {
       if (r.sync.ok) setMsg(done)
-      else setError(syncErrorText(r.sync.error ?? 'unknown'))
+      else setError(withDetail(r.sync.error ?? 'unknown', r.sync.errorDetail))
       requestSync()
       return
     }
@@ -392,6 +394,12 @@ export default function SyncSection() {
           {view?.lastError && (
             <div className="stack">
               <p className="warn">{`최근 오류(${formatLocal(view.lastError.at)}): ${syncErrorText(view.lastError.code)}`}</p>
+              {syncErrorDetailAt(view.lastError.at) && (
+                <details>
+                  <summary>자세히</summary>
+                  <p className="muted">{syncErrorDetailAt(view.lastError.at)}</p>
+                </details>
+              )}
               {view.lastError.code === 'stale-self' && ask !== 'replace' && (
                 <div className="row"><button type="button" disabled={dis} onClick={() => setAsk('replace')}>드라이브 자료로 바꾸기</button></div>
               )}

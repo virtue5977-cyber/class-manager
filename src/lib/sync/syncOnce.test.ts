@@ -6,7 +6,7 @@ import { GoogleApiError } from '../google/google'
 import { mergeWrite, readRaw } from '../vault/middleware'
 import { createDriveStore, type DriveStore } from './driveStore'
 import { fakeDrive, type FakeDrive } from './fakeDrive'
-import { getSyncState, setSyncState, isDirty, syncErrorText } from './state'
+import { getSyncState, syncErrorDetailAt, setSyncState, isDirty, syncErrorText } from './state'
 import { buildWsync, openWsync } from './wsync'
 import { SYNC_TABLES } from './tables'
 import { syncOnce, tombstoneGc, isCollectable, syncWarningText, decideRow, type SyncResult } from './syncOnce'
@@ -487,6 +487,18 @@ describe('syncOnce', () => {
     expect((await B.sync()).ok).toBe(true)
     expect(await B.db.students.get(s.id)).toBeDefined()
     expect(alive(await B.db.notes.toArray())).toHaveLength(2)
+  })
+
+  test('권한 부족: 코드와 자세한 이유를 돌려주고, DB에는 코드만 남긴다', async () => {
+    const w = await world()
+    const A = await w.pc('A')
+    w.d.failNext({ status: 403, reason: 'insufficientPermissions' })
+    const r = await A.sync()
+    expect(r).toMatchObject({ ok: false, error: 'permission', errorDetail: 'HTTP 403 · insufficientPermissions' })
+    const st = await getSyncState(A.db)
+    expect(Object.keys(st.lastError!).sort()).toEqual(['at', 'code'])
+    expect(syncErrorDetailAt(st.lastError!.at)).toBe('HTTP 403 · insufficientPermissions')
+    expect(syncErrorDetailAt('2020-01-01T00:00:00.000Z')).toBeUndefined()
   })
 
   test('upload fail', async () => {

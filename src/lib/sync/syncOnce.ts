@@ -8,7 +8,7 @@ import { bump, decide, dedupe, newestPeer, type SyncRow } from './merge'
 import { buildWsync, openFile, openWsync, sealFile, type Snapshot } from './wsync'
 import type { DeviceEntry, DriveStore } from './driveStore'
 import {
-  getBaseEntries, getSyncState, isDirty, markBase, setSyncState, syncErrorCode,
+  getBaseEntries, getSyncState, isDirty, markBase, noteSyncError, setSyncState, syncErrorCode,
   type BaseEntry, type SyncDevice, type SyncErrorCode, type SyncState,
 } from './state'
 import { mergeWrite } from '../vault/middleware'
@@ -34,6 +34,8 @@ export type SyncWarning = string
 export interface SyncResult {
   ok: boolean
   error?: SyncErrorCode
+  /** 오류의 자세한 이유(화면용, 저장하지 않는다) */
+  errorDetail?: string
   /** 합친 다른 기기 스냅숏 수 */
   pulled: number
   /** 이 PC에 쓴 행 수(넣기·고치기·하드 삭제) */
@@ -523,7 +525,7 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
         if (err instanceof GoogleApiError && err.status === 404) { gcBlocked = true; continue } // 목록 뒤에 지워진 기기 파일
         if (err instanceof GoogleApiError) throw err
         const code = syncErrorCode(err)
-        warn(`${code === 'unknown' ? 'bad-snapshot' : code}:${name}`)
+        warn(`${code === 'unknown' || code === 'too-big' ? 'bad-snapshot' : code}:${name}`)
         gcBlocked = true
         continue
       }
@@ -644,8 +646,10 @@ export async function syncOnce(p: SyncOnceParams): Promise<SyncResult> {
   } catch (e) {
     if (p.signal?.aborted) throw e instanceof Error && e.message === 'SYNC_ABORTED' ? e : new Error('SYNC_ABORTED') // 취소된 실행은 어떤 오류든 상태(lastError)를 쓰지 않는다
     const code = syncErrorCode(e)
-    try { await setSyncState(db, { lastError: { code, at: now().toISOString() } }) } catch { /* 상태 저장 실패는 원래 오류를 가리지 않는다 */ }
-    if (e instanceof GoogleApiError) return { ...result, ok: false, error: code }
+    const at = now().toISOString()
+    const errorDetail = noteSyncError(at, e)
+    try { await setSyncState(db, { lastError: { code, at } }) } catch { /* 상태 저장 실패는 원래 오류를 가리지 않는다 */ }
+    if (e instanceof GoogleApiError) return { ...result, ok: false, error: code, errorDetail }
     throw e
   }
 }

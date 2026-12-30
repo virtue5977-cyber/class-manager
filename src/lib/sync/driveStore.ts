@@ -1,6 +1,7 @@
 // 구글 드라이브 'Watson' 폴더(스펙 §7.4). 1.0.1 exe가 허용하는 주소만 쓴다.
 //   GET/POST /drive/v3/files, GET/PATCH?/DELETE /drive/v3/files/<id>, (이어 올리기·받기는 uploadResumable/download)
-import { callJson, GoogleApiError, googleDownload, googleUpload, type GoogleBridge } from '../google/google'
+import { callJson, GoogleApiError, googleDownload, googleErrorText, googleUpload, type GoogleBridge } from '../google/google'
+import { ipcMessage } from '../notes/folders'
 import type { Wrapped } from '../vault/keys'
 
 export interface KeyFile extends Wrapped { v: 1; keyId: string; check: string; updatedAt: string }
@@ -32,7 +33,24 @@ function parseKeyFile(text: string): KeyFile {
 }
 const ignore404 = async (p: Promise<unknown>) => { try { await p } catch (e) { if (!(e instanceof GoogleApiError && e.status === 404)) throw e } }
 
-export function createDriveStore(g: GoogleBridge, opts: { pageSize?: number; recheckDelayMs?: number } = {}) {
+/** exe는 네트워크 실패를 글로만 던진다(IPC는 message만 넘긴다) → 상태 0인 GoogleApiError로 바꾼다. */
+function withNetworkErrors(g: GoogleBridge): GoogleBridge {
+  const net = async <T>(p: Promise<T>): Promise<T> => {
+    try { return await p } catch (e) {
+      const text = googleErrorText(0)
+      throw ipcMessage(e) === text ? new GoogleApiError(0, 'network', text) : e
+    }
+  }
+  return {
+    ...g,
+    api: (...a) => net(g.api(...a)),
+    ...(g.uploadResumable ? { uploadResumable: (...a: Parameters<NonNullable<GoogleBridge['uploadResumable']>>) => net(g.uploadResumable!(...a)) } : {}),
+    ...(g.download ? { download: (...a: Parameters<NonNullable<GoogleBridge['download']>>) => net(g.download!(...a)) } : {}),
+  }
+}
+
+export function createDriveStore(bridge: GoogleBridge, opts: { pageSize?: number; recheckDelayMs?: number } = {}) {
+  const g = withNetworkErrors(bridge)
   const pageSize = opts.pageSize ?? 100
   const recheckDelayMs = opts.recheckDelayMs ?? 3000
 

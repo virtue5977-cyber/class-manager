@@ -5,7 +5,7 @@ import type { AppDB } from '../db/schema'
 import { registerFlush } from '../ui/flush'
 import { APP_VERSION } from '../update/update'
 import { runExclusive } from './queue'
-import { getSyncState, isDirty } from './state'
+import { getSyncState, isDirty, noteSyncError, setSyncState } from './state'
 import { SYNC_TABLES } from './tables'
 import { syncOnce, type SyncOnceParams, type SyncResult } from './syncOnce'
 import type { DriveStore } from './driveStore'
@@ -109,6 +109,12 @@ export function startSyncRunner(p: SyncRunnerParams): () => void {
         }), timeout]).finally(() => clearTimeout(hung))
         emit(result.ok ? { state: 'idle', result } : { state: 'error', result })
       } catch (error) {
+        // 시간 초과로 버린 실행은 스스로 lastError를 쓰지 않는다(취소) → 여기서 이유를 적는다. 줄을 붙들지 않게 기다리지 않는다.
+        if (!stopped && error instanceof Error && error.message === 'sync-timeout') {
+          const at = p.now().toISOString()
+          noteSyncError(at, error)
+          void setSyncState(p.db, { lastError: { code: 'timeout', at } }).catch(() => {})
+        }
         emit(stopped ? { state: 'idle' } : { state: 'error', error })
       } finally {
         running = false

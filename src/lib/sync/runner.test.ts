@@ -3,7 +3,7 @@ import { createDb } from '../db/schema'
 import { newRecord } from '../db/records'
 import { flushAll } from '../ui/flush'
 import { runExclusive } from './queue'
-import { setSyncState } from './state'
+import { getSyncState, setSyncState } from './state'
 import type { SyncResult } from './syncOnce'
 import { getSyncRunState, onSyncState, pauseSync, resumeSync, startSyncRunner, type SyncRunState } from './runner'
 
@@ -270,7 +270,7 @@ describe('sync runner', () => {
   test('minor: 멈춘 동기화는 5분 뒤 error로 알리고 줄을 놓는다', async () => {
     const seen: SyncRunState[] = []
     const un = onSyncState((s) => seen.push(s.state))
-    const { run } = await setup({ run: () => new Promise(() => {}) })
+    const { db, run } = await setup({ run: () => new Promise(() => {}) })
     let backedUp = false
     void runExclusive(async () => { backedUp = true })
     await vi.advanceTimersByTimeAsync(4 * 60_000)
@@ -281,6 +281,7 @@ describe('sync runner', () => {
     expect(seen).toEqual(['running', 'error'])
     expect(getSyncRunState().error).toEqual(new Error('sync-timeout'))
     expect(backedUp).toBe(true)
+    expect((await getSyncState(db)).lastError?.code).toBe('timeout')
     expect(run).toHaveBeenCalledTimes(1)
     un()
   })

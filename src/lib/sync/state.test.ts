@@ -4,7 +4,7 @@ import { createDb } from '../db/schema'
 import { newRecord } from '../db/records'
 import { readRaw } from '../vault/middleware'
 import { deviceTag } from '../backup/service'
-import { getSyncState, setSyncState, isDirty, markBase, getBase, syncErrorCode, syncErrorText } from './state'
+import { getSyncState, setSyncState, isDirty, markBase, getBase, syncErrorCode, syncErrorDetail, syncErrorText } from './state'
 import { GoogleApiError } from '../google/google'
 import { syncKeyFrom, rowHash } from './hash'
 
@@ -64,6 +64,28 @@ describe('sync state', () => {
     const raw = await readRaw(db, 'sync_rows')
     expect(raw).toEqual([{ id: 'notes\u0000a', hash: H('1') }])
     expect(raw[0].hash).toMatch(/^[0-9a-f]{64}$/)
+  })
+
+  test('syncErrorCode: 드라이브 권한 부족·막힘·60MB 초과·시간 초과를 따로 나눈다', () => {
+    expect(syncErrorCode(new GoogleApiError(403, 'insufficientPermissions', 'x'))).toBe('permission')
+    expect(syncErrorCode(new GoogleApiError(403, 'ACCESS_TOKEN_SCOPE_INSUFFICIENT', 'x'))).toBe('permission')
+    expect(syncErrorCode(new GoogleApiError(403, 'accessNotConfigured', 'x'))).toBe('blocked')
+    expect(syncErrorCode(new GoogleApiError(403, 'domainPolicy', 'x'))).toBe('blocked')
+    expect(syncErrorCode(new GoogleApiError(403, 'appNotAuthorizedToFile', 'x'))).toBe('unknown')
+    expect(syncErrorCode(new Error("Error invoking remote method 'google:upload-resumable': Error: 파일이 너무 큽니다(60MB까지)."))).toBe('too-big')
+    expect(syncErrorCode(new Error('sync-timeout'))).toBe('timeout')
+    expect(syncErrorText('permission')).toMatch(/드라이브 권한/)
+    expect(syncErrorText('too-big')).toMatch(/60MB/)
+  })
+  test('syncErrorDetail: HTTP 상태·구글 이유, exe 메시지. 이상한 이유와 DB 오류 본문은 싣지 않는다', () => {
+    expect(syncErrorDetail(new GoogleApiError(403, 'insufficientPermissions', 'x'))).toBe('HTTP 403 · insufficientPermissions')
+    expect(syncErrorDetail(new GoogleApiError(500, undefined, 'x'))).toBe('HTTP 500')
+    expect(syncErrorDetail(new GoogleApiError(400, '가상학생 010-0000-0000', 'x'))).toBe('HTTP 400')
+    expect(syncErrorDetail(new GoogleApiError(0, 'network', 'x'))).toBe('네트워크 연결 실패')
+    expect(syncErrorDetail(new Error("Error invoking remote method 'google:api': Error: 구글 인증에 실패했습니다."))).toBe('구글 인증에 실패했습니다.')
+    const db = new Error('Key 가상학생 already exists'); db.name = 'ConstraintError'
+    expect(syncErrorDetail(db)).toBe('ConstraintError')
+    expect(syncErrorDetail(new Error('가'.repeat(500)))).toHaveLength(200)
   })
 
   test('syncErrorCode 매핑', () => {

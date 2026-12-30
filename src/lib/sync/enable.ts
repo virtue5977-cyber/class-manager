@@ -13,7 +13,7 @@ import { storeBackupKey, writeSafetyBackup, type DerivedPassKey, type SafetyTarg
 import { GoogleApiError } from '../google/google'
 import { blobIds } from '../notes/blobs'
 import type { DriveStore, KeyFile } from './driveStore'
-import { getSyncState, markBase, setSyncState, syncErrorCode, type SyncErrorCode } from './state'
+import { getSyncState, markBase, setSyncState, syncErrorCode, syncErrorDetail, type SyncErrorCode } from './state'
 import { syncOnce, STALE_MS, type SyncOnceParams, type SyncResult } from './syncOnce'
 import { openWsync, type Snapshot } from './wsync'
 import { SYNC_TABLES, syncableRow } from './tables'
@@ -85,7 +85,7 @@ export type EnableResult =
   | { kind: 'need-drive-pass' }
   | { kind: 'recreate-key' }
   /** store-uncertain: recoveryCode·dbName·reopen:true도 준다(vault가 새 DB를 가리킬 수 있다). */
-  | { kind: 'error'; code: EnableErrorCode; drive?: SyncErrorCode; recoveryCode?: string; dbName?: string; reopen?: boolean }
+  | { kind: 'error'; code: EnableErrorCode; drive?: SyncErrorCode; driveDetail?: string; recoveryCode?: string; dbName?: string; reopen?: boolean }
 
 export interface EnableParams {
   db: AppDB
@@ -263,7 +263,7 @@ export async function enableSync(p: EnableParams): Promise<EnableResult> {
 }
 
 function driveError(e: unknown): Err {
-  if (e instanceof GoogleApiError) return { kind: 'error', code: 'drive', drive: syncErrorCode(e) }
+  if (e instanceof GoogleApiError) return { kind: 'error', code: 'drive', drive: syncErrorCode(e), driveDetail: syncErrorDetail(e) }
   if (e instanceof Error && e.message === 'BAD_KEY_FILE') return err('bad-key-file')
   throw e
 }

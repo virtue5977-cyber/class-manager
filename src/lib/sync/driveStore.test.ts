@@ -101,6 +101,18 @@ describe('driveStore', () => {
     d.failNext({ status: 403, reason: 'storageQuotaExceeded' })
     await expect(s.createRoot().then((r) => r.id)).rejects.toMatchObject({ status: 403, reason: 'storageQuotaExceeded' })
   })
+  test('exe가 던진 네트워크 실패는 GoogleApiError(0)로, 다른 메시지는 그대로', async () => {
+    const d = fakeDrive(); const s = createDriveStore(d, { recheckDelayMs: 0 })
+    // exe가 실제로 쓰는 문구로 던지게 한다(문구가 바뀌면 이 시험이 알려 준다)
+    const client = G.createGoogleClient({ fetchFn: async () => { throw new Error('offline') }, store: { load: async () => ({ refresh: 'r', scopes: [], email: null }) }, readClient: () => ({ client_id: 'a', client_secret: 'b' }) })
+    const msg = (await client.api('GET', '/drive/v3/files').catch((e: Error) => e)).message
+    d.api = async () => { throw new Error(`Error invoking remote method 'google:api': Error: ${msg}`) }
+    await expect(s.findRoot()).rejects.toMatchObject({ name: 'GoogleApiError', status: 0 })
+    d.download = async () => { throw new Error(`Error invoking remote method 'google:download': Error: ${msg}`) }
+    await expect(s.downloadDevice('f1')).rejects.toMatchObject({ name: 'GoogleApiError', status: 0 })
+    d.api = async () => { throw new Error('구글 인증에 실패했습니다.') }
+    await expect(s.findRoot()).rejects.toThrow('구글 인증에 실패했습니다.')
+  })
   test('쓴 모든 api 주소가 exe 허용 목록을 통과한다', async () => {
     const d = fakeDrive(); const s = createDriveStore(d, { pageSize: 1, recheckDelayMs: 0 }); const root = (await s.createRoot()).id
     await s.writeKeyFile(root, kf); await s.readKeyFile(root)

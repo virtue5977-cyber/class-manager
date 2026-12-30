@@ -16,7 +16,8 @@ import { VaultSessionContext, type VaultSession } from '../../lib/vault/rewrapCo
 import { createDriveStore } from '../../lib/sync/driveStore'
 import { fakeDrive, type FakeDrive } from '../../lib/sync/fakeDrive'
 import { getSyncState, setSyncState } from '../../lib/sync/state'
-import { syncErrorText } from '../../lib/sync/state'
+import { noteSyncError, syncErrorText } from '../../lib/sync/state'
+import { GoogleApiError } from '../../lib/google/google'
 import { createClass, saveStudent, emptyStudent } from '../../lib/roster/roster'
 import { syncUi } from '../../lib/sync/syncUi'
 import {
@@ -355,6 +356,11 @@ describe('EnableResult·ReplaceResult 갈래', () => {
     expect(await screen.findByText(syncErrorText('offline'))).toBeInTheDocument()
   })
 
+  test('drive 오류에 자세한 이유가 있으면 함께 보인다', async () => {
+    await go({ kind: 'error', code: 'drive', drive: 'permission', driveDetail: 'HTTP 403 · insufficientPermissions' })
+    expect(await screen.findByText(`${syncErrorText('permission')} (자세히: HTTP 403 · insufficientPermissions)`)).toBeInTheDocument()
+  })
+
   test('peer-unreadable(바꾸기)·no-drive-data·merge 실패 문구', async () => {
     const results: ReplaceResult[] = [
       { kind: 'error', code: 'peer-unreadable', skipped: [{ deviceId: 'd1', reason: 'newer-format' }] },
@@ -434,6 +440,15 @@ describe('켜져 있을 때', () => {
     expect(await screen.findByRole('button', { name: '여러 PC 동기화 켜기' })).toBeInTheDocument()
     expect(hooks.log.indexOf('pause:disconnect')).toBeLessThan(hooks.log.indexOf('disconnect'))
     expect(hooks.log).toContain('resume:disconnect')
+  })
+
+  test('최근 오류의 자세한 이유: 이번 실행에서 난 것만 보인다', async () => {
+    const at = '2026-11-30T02:00:00.000Z'
+    noteSyncError(at, new GoogleApiError(403, 'insufficientPermissions', 'x'))
+    const a = await on({ lastError: { code: 'permission', at } })
+    mount(a)
+    expect(await screen.findByText('HTTP 403 · insufficientPermissions')).toBeInTheDocument()
+    expect(screen.getByText('자세히')).toBeInTheDocument()
   })
 
   test('최근 오류 stale-self → 드라이브 자료로 바꾸기(replaceWithDrive, 동기화 멈춤 안에서)', async () => {

@@ -3,9 +3,15 @@ import { deviceId } from '../backup/service'
 import { readRaw } from '../vault/middleware'
 import { SYNC_TABLES } from './tables'
 import { GoogleApiError, googleErrorText } from '../google/google'
+import { ipcMessage } from '../notes/folders'
 
-export const SYNC_ERROR_CODES = ['auth', 'quota', 'storage', 'rate', 'offline', 'newer-format', 'key-mismatch', 'bad-snapshot', 'stale-self', 'unknown'] as const
+export const SYNC_ERROR_CODES = ['auth', 'quota', 'storage', 'rate', 'offline', 'newer-format', 'key-mismatch', 'bad-snapshot', 'stale-self', 'permission', 'blocked', 'too-big', 'timeout', 'unknown'] as const
 export type SyncErrorCode = (typeof SYNC_ERROR_CODES)[number]
+
+/** exe(googleApi.cjs MSG_BIG)가 던지는 말의 앞부분 */
+const TOO_BIG = '파일이 너무 큽니다'
+const PERMISSION_REASONS = new Set(['insufficientPermissions', 'ACCESS_TOKEN_SCOPE_INSUFFICIENT'])
+const BLOCKED_REASONS = new Set(['accessNotConfigured', 'access_not_configured', 'admin_policy_enforced', 'domainPolicy'])
 
 /** 오류 → 닫힌 코드. 서버 본문·행 글은 어디에도 남기지 않는다. */
 export function syncErrorCode(err: unknown): SyncErrorCode {
@@ -15,15 +21,40 @@ export function syncErrorCode(err: unknown): SyncErrorCode {
     if (err.status === 429) return 'rate'
     if (err.reason !== undefined && /quota|rateLimit|dailyLimit|RESOURCE_EXHAUSTED/i.test(err.reason)) return 'quota'
     if (err.status === 0) return 'offline'
+    if (err.reason !== undefined && PERMISSION_REASONS.has(err.reason)) return 'permission'
+    if (err.reason !== undefined && BLOCKED_REASONS.has(err.reason)) return 'blocked'
     return 'unknown'
   }
-  const m = err instanceof Error ? err.message : ''
+  const m = err instanceof Error ? ipcMessage(err) : ''
+  if (m.startsWith(TOO_BIG)) return 'too-big'
+  if (m === 'sync-timeout') return 'timeout'
   if (m === 'NEWER_FORMAT') return 'newer-format'
   if (m === 'KEY_MISMATCH') return 'key-mismatch'
   if (m === 'BAD_SNAPSHOT') return 'bad-snapshot'
   if (m === 'STALE_SELF') return 'stale-self'
   return 'unknown'
 }
+
+/**
+ * 화면의 '자세히'에 보일 이유(HTTP 상태·구글 reason 또는 exe 메시지). 메모리에만 두고 DB에 적지 않는다.
+ * DB·브라우저 오류(이름이 Error가 아닌 것)는 본문에 행 값이 섞일 수 있어 이름만.
+ */
+export function syncErrorDetail(err: unknown): string {
+  if (err instanceof GoogleApiError) {
+    if (err.status === 0) return '네트워크 연결 실패'
+    return `HTTP ${err.status}${err.reason && /^[A-Za-z0-9_.-]{1,64}$/.test(err.reason) ? ` · ${err.reason}` : ''}`
+  }
+  if (!(err instanceof Error)) return '알 수 없는 오류'
+  return (err.name === 'Error' ? ipcMessage(err) : err.name).slice(0, 200)
+}
+
+let lastDetail: { at: string; detail: string } | null = null
+/** lastError(at)에 적은 오류의 자세한 이유를 메모리에 둔다(마지막 하나만). */
+export function noteSyncError(at: string, err: unknown): string {
+  lastDetail = { at, detail: syncErrorDetail(err) }
+  return lastDetail.detail
+}
+export const syncErrorDetailAt = (at: string): string | undefined => (lastDetail?.at === at ? lastDetail.detail : undefined)
 
 const TEXTS: Record<SyncErrorCode, string> = {
   auth: googleErrorText(401),
@@ -35,6 +66,10 @@ const TEXTS: Record<SyncErrorCode, string> = {
   'key-mismatch': '동기화 암호 키가 맞지 않습니다. 키를 다시 확인하세요.',
   'bad-snapshot': '드라이브의 동기화 자료가 손상되었습니다.',
   'stale-self': '이 PC는 90일 넘게 동기화하지 않아 드라이브 자료로 바꿔야 합니다. 설정 > 구글 계정에서 “드라이브 자료로 바꾸기”를 누르세요.',
+  permission: '구글 드라이브 권한이 없습니다. 설정 > 구글 계정에서 다시 연결하고, 구글 화면에서 드라이브 권한에 체크하세요.',
+  blocked: '구글 드라이브를 쓸 수 없게 막혀 있습니다. 학교 계정은 관리자가 막았을 수 있으니 개인 Gmail을 써 보세요. 직접 만든 연결 파일을 쓴다면 Google Drive API가 켜져 있는지 확인하세요.',
+  'too-big': '동기화할 자료가 한 번에 보낼 수 있는 크기(60MB)를 넘었습니다.',
+  timeout: '동기화가 5분 안에 끝나지 않아 멈췄습니다. 인터넷 연결을 확인하고 다시 하세요.',
   unknown: '동기화 중 오류가 났습니다. 잠시 뒤 다시 하세요.',
 }
 export const syncErrorText = (code: SyncErrorCode): string => TEXTS[code]
